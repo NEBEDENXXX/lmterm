@@ -660,6 +660,9 @@ test("TUI slash palette completes a command and slash commands manage the active
     let all = await waitFrame(h.setup, (f) => /of \d+/.test(f) && f.includes("/help"));
     assert.match(all, /1-\d+ of \d+/);
     assert.doesNotMatch(all, /\/quit/);
+    const helpLine = all.split("\n").findIndex((line) => line.includes("/help"));
+    const newLine = all.split("\n").findIndex((line) => line.includes("/new "));
+    assert.equal(newLine, helpLine + 2);
     h.setup.mockInput.pressArrow("up");
     all = await waitFrame(h.setup, (f) => f.includes("/quit"));
     assert.match(all, /of \d+/);

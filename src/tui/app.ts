@@ -194,6 +194,22 @@ function wrapRows(text: string, width: number, limit: number): { index: number; 
   return out;
 }
 
+function parseHex(color: string): [number, number, number] | null {
+  const value = color.trim().replace(/^#/, "");
+  if (!/^[0-9a-f]{3}$/i.test(value) && !/^[0-9a-f]{6}$/i.test(value)) return null;
+  const full = value.length === 3 ? value.split("").map((ch) => ch + ch).join("") : value;
+  return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
+}
+
+function mixHex(from: string, to: string, amount: number): string {
+  const a = parseHex(from);
+  const b = parseHex(to);
+  if (!a || !b) return from;
+  const t = Math.max(0, Math.min(1, amount));
+  const channel = (index: number) => Math.round(a[index]! + (b[index]! - a[index]!) * t).toString(16).padStart(2, "0");
+  return `#${channel(0)}${channel(1)}${channel(2)}`;
+}
+
 function clipLine(text: string, width: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length <= width ? clean : `${clean.slice(0, Math.max(1, width - 1))}…`;
@@ -3021,8 +3037,9 @@ export class TuiApp {
 
   private renderSlashPalette(): void {
     if (!this.slashOpen || !this.slashBox || !this.slashText) return;
+    const c = this.colors;
     const total = this.slashMatches.length;
-    const rows = Math.max(2, Math.min(18, (this.renderer.height || 24) - 11, total || 1));
+    const rows = Math.max(2, Math.min(12, Math.floor(((this.renderer.height || 24) - 13) / 2), total || 1));
     if (this.slashIndex < this.slashScroll) this.slashScroll = this.slashIndex;
     if (this.slashIndex >= this.slashScroll + rows) this.slashScroll = this.slashIndex - rows + 1;
     this.slashScroll = clamp(this.slashScroll, 0, Math.max(0, total - rows));
@@ -3035,24 +3052,37 @@ export class TuiApp {
       lines.push(...chunks);
     };
     const range = total === 0 ? "no matches" : `${this.slashScroll + 1}-${this.slashScroll + visible.length} of ${total}`;
-    pushLine([[" /", { fg: this.colors.accent, bold: true }], [`${this.slashQuery}`, { fg: this.colors.text }], [`  ${range}`, { fg: this.colors.dim }]]);
+    pushLine([[" /", { fg: c.accent, bold: true }], [`${this.slashQuery}`, { fg: c.text }], [`  ${range}`, { fg: c.dim }]]);
     if (total === 0) {
-      pushLine([["  no command matches — Esc closes, /help lists everything", { fg: this.colors.warning }]]);
+      pushLine([["  no command matches — Esc closes, /help lists everything", { fg: c.warning }]]);
     }
     visible.forEach((command, index) => {
-      const selected = this.slashScroll + index === this.slashIndex;
+      const absolute = this.slashScroll + index;
+      const distance = Math.abs(absolute - this.slashIndex);
+      const selected = distance === 0;
+      const fade = selected ? 0 : Math.min(0.72, distance * 0.14);
+      const nameColor = selected ? c.selectedFg : mixHex(c.text, c.bg, fade);
+      const descColor = selected ? c.selectedFg : mixHex(c.muted, c.bg, Math.min(0.85, fade + 0.14));
+      const marker = selected ? "▌ " : "  ";
       const name = `/${command.name}${command.args ? ` ${command.args}` : ""}`;
-      const marker = selected ? "› " : "  ";
+      const nameText = truncate(name, Math.max(10, width - (compact ? 2 : 30)));
       const chunks: ChunkPart[] = [
-        [marker, { fg: selected ? this.colors.accent : this.colors.dim, bold: selected }],
-        [truncate(name, Math.max(10, width - (compact ? 2 : 30))), { fg: selected ? this.colors.accent : this.colors.text, bold: selected }],
+        [marker, { fg: selected ? c.accent : c.dim, bg: selected ? c.selectedBg : undefined, bold: selected }],
+        [nameText, { fg: nameColor, bg: selected ? c.selectedBg : undefined, bold: selected }],
       ];
-      if (!compact) chunks.push([`  ${truncate(command.description, Math.max(10, width - stringWidth(name) - 8))}`, { fg: this.colors.dim }]);
+      let used = stringWidth(marker) + stringWidth(nameText);
+      if (!compact) {
+        const desc = truncate(command.description, Math.max(10, width - used - 4));
+        chunks.push([`  ${desc}`, { fg: descColor, bg: selected ? c.selectedBg : undefined }]);
+        used += 2 + stringWidth(desc);
+      }
+      if (selected && used < width) chunks.push([" ".repeat(width - used), { bg: c.selectedBg }]);
       pushLine(chunks);
+      if (index !== visible.length - 1) pushLine([[" ", {}]]);
     });
-    pushLine([["  ↑↓/PgUp/PgDn select · Tab complete · Enter run · Esc close", { fg: this.colors.dim }]]);
+    pushLine([["  ↑↓/PgUp/PgDn select · Tab complete · Enter run · Esc close", { fg: c.dim }]]);
     this.slashText.content = styled(lines);
-    const height = visible.length + 2 + (total === 0 ? 1 : 0);
+    const height = visible.length === 0 ? 3 : visible.length * 2 + 1;
     this.slashText.height = height;
     this.slashBox.height = height;
     this.slashBox.visible = true;
