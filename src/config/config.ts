@@ -49,54 +49,16 @@ export type McpPolicy = (typeof MCP_POLICIES)[number];
 
 export interface TuiKeybindings {
   newSession: string;
-  modelPicker: string;
-  search: string;
-  refresh: string;
-  editLast: string;
+  searchChats: string;
   help: string;
-  modelManager: string;
-  presets: string;
-  params: string;
-  regenerate: string;
-  mcp: string;
-  export: string;
-  copyLast: string;
-  settings: string;
-  toggleSidebar: string;
-  toggleRight: string;
-  commandPalette: string;
-  attach: string;
-  downloads: string;
-  chooseModel: string;
-  searchModels: string;
-  messageActions: string;
-  copySelection: string;
 }
+
+export const BASE_KEYBINDING_KEYS = ["newSession", "searchChats", "help"] as const;
 
 export const DEFAULT_TUI_KEYBINDINGS: TuiKeybindings = {
   newSession: "ctrl+n",
-  modelPicker: "ctrl+p",
-  search: "ctrl+f",
-  refresh: "ctrl+r",
-  editLast: "ctrl+shift+e",
+  searchChats: "ctrl+k",
   help: "f1",
-  modelManager: "f2",
-  presets: "f3",
-  params: "f4",
-  regenerate: "f5",
-  mcp: "f6",
-  export: "f7",
-  copyLast: "f8",
-  settings: "f9",
-  toggleSidebar: "ctrl+b",
-  toggleRight: "ctrl+e",
-  commandPalette: "ctrl+k",
-  attach: "ctrl+o",
-  downloads: "ctrl+d",
-  chooseModel: "ctrl+m",
-  searchModels: "ctrl+l",
-  messageActions: "ctrl+shift+a",
-  copySelection: "ctrl+shift+c",
 };
 
 export type SessionSort = "updated" | "created" | "title";
@@ -257,28 +219,8 @@ const keybindingValueSchema = z.string().transform((value, ctx) => {
 const keybindingsSchema = z
   .object({
     newSession: keybindingValueSchema,
-    modelPicker: keybindingValueSchema,
-    search: keybindingValueSchema,
-    refresh: keybindingValueSchema,
-    editLast: keybindingValueSchema,
+    searchChats: keybindingValueSchema,
     help: keybindingValueSchema,
-    modelManager: keybindingValueSchema,
-    presets: keybindingValueSchema,
-    params: keybindingValueSchema,
-    regenerate: keybindingValueSchema,
-    mcp: keybindingValueSchema,
-    export: keybindingValueSchema,
-    copyLast: keybindingValueSchema,
-    settings: keybindingValueSchema,
-    toggleSidebar: keybindingValueSchema,
-    toggleRight: keybindingValueSchema,
-    commandPalette: keybindingValueSchema,
-    attach: keybindingValueSchema,
-    downloads: keybindingValueSchema,
-    chooseModel: keybindingValueSchema,
-    searchModels: keybindingValueSchema,
-    messageActions: keybindingValueSchema,
-    copySelection: keybindingValueSchema,
   })
   .strict()
   .refine((bindings) => new Set(Object.values(bindings)).size === Object.keys(bindings).length, "Key bindings must be unique.");
@@ -371,9 +313,9 @@ function mergeDefaults(raw: Record<string, unknown>): Record<string, unknown> {
   out.defaults = { ...DEFAULT_GENERATION, ...(typeof raw.defaults === "object" && raw.defaults ? raw.defaults : {}) };
   const rawTui = typeof raw.tui === "object" && raw.tui ? raw.tui as Record<string, unknown> : {};
   const rawBindings = typeof rawTui.keybindings === "object" && rawTui.keybindings ? rawTui.keybindings as Record<string, unknown> : {};
-  const keybindings: Record<string, unknown> = { ...DEFAULT_TUI_KEYBINDINGS, ...rawBindings };
-  if (rawBindings.editLast === "ctrl+e" && rawBindings.toggleRight === undefined) {
-    keybindings.editLast = "ctrl+shift+e";
+  const keybindings: Record<string, unknown> = { ...DEFAULT_TUI_KEYBINDINGS };
+  for (const key of BASE_KEYBINDING_KEYS) {
+    if (typeof rawBindings[key] === "string") keybindings[key] = rawBindings[key];
   }
   out.tui = {
     ...DEFAULT_CONFIG.tui,

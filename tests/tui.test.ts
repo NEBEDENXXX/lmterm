@@ -100,9 +100,9 @@ test("TUI renders the minimal rosewood layout and right-side drawer down to 80x2
     assert.match(frame, /manage/);
     assert.match(frame, /refresh/);
 
-    const tabLine = frame.split("\n").findIndex((line) => line.includes("models 1/3") && line.includes("system"));
+    const tabLine = frame.split("\n").findIndex((line) => line.includes("models 1/3"));
     assert.ok(tabLine >= 0);
-    await h.setup.mockMouse.click(frame.split("\n")[tabLine]!.indexOf("system") + 1, tabLine);
+    for (let i = 0; i < 5; i++) h.setup.mockInput.pressArrow("right");
     frame = await waitFrame(h.setup, (f) => f.includes("lm studio") && f.includes("CPU"));
     assert.match(frame, /RAM/);
     assert.match(frame, /online/);
@@ -194,7 +194,7 @@ test("TUI assigns a model from the drawer and sends a message with Enter", async
   }
 });
 
-test("TUI F1 opens help and Escape closes it; F2 lists models", async () => {
+test("TUI F1 opens help and Escape closes it; the models command lists models", async () => {
   const h = await openTui(110, 32, modelsRoute());
   try {
     await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
@@ -206,7 +206,8 @@ test("TUI F1 opens help and Escape closes it; F2 lists models", async () => {
     await h.setup.flush();
     await waitFrame(h.setup, (f) => !f.includes("Help — LM Terminal"));
 
-    h.setup.mockInput.pressKey("F2");
+    await h.setup.mockInput.typeText("/models");
+    h.setup.mockInput.pressEnter();
     const manager = await waitFrame(h.setup, (f) => f.includes("Model manager"));
     assert.match(manager, /Test Chat Model/);
     assert.match(manager, /Test Loaded Model/);
@@ -255,7 +256,8 @@ test("TUI hides, shows and resizes the chat sidebar with keys and clicks", async
   const h = await openTui(110, 34, modelsRoute());
   try {
     await waitFrame(h.setup, (f) => f.includes("chats · updated") && f.includes("New chat"));
-    h.setup.mockInput.pressKey("b", { ctrl: true });
+    await h.setup.mockInput.typeText("/sidebar");
+    h.setup.mockInput.pressEnter();
     let frame = await waitFrame(h.setup, (f) => f.includes("»") && !f.includes("chats · updated"));
     assert.equal(h.ctx.config.tui.leftCollapsed, true);
 
@@ -268,13 +270,20 @@ test("TUI hides, shows and resizes the chat sidebar with keys and clicks", async
     assert.equal(h.ctx.config.tui.leftCollapsed, false);
 
     const before = h.ctx.config.tui.leftWidth;
-    h.setup.mockInput.pressKey("]");
+    const widerLine = frame.split("\n").findIndex((line) => line.includes("‹") && line.includes("›"));
+    const widerX = frame.split("\n")[widerLine]!.lastIndexOf("›");
+    await h.setup.flush();
+    await h.setup.mockMouse.click(widerX, widerLine, undefined, { delayMs: 30 });
     await waitFor(() => h.ctx.config.tui.leftWidth === before + 4);
-    h.setup.mockInput.pressKey("[");
+    frame = await waitFrame(h.setup, (f) => f.includes("chats · updated"));
+    const narrowLine = frame.split("\n").findIndex((line) => line.includes("‹") && line.includes("›"));
+    const narrowX = frame.split("\n")[narrowLine]!.indexOf("‹");
+    await h.setup.mockMouse.click(narrowX, narrowLine, undefined, { delayMs: 30 });
     await waitFor(() => h.ctx.config.tui.leftWidth === before);
 
     h.setup.mockInput.pressEscape();
     await h.setup.flush();
+    await h.setup.mockMouse.click(h.ctx.config.tui.leftWidth + 6, 30, undefined, { delayMs: 30 });
     await h.setup.mockInput.typeText("/folder Work");
     h.setup.mockInput.pressEnter();
     frame = await waitFrame(h.setup, (f) => /[▾▸] Work/.test(f));
@@ -302,24 +311,74 @@ test("TUI switches right panel tabs and toggles skills with clicks and keys", as
     const frame = await waitFrame(h.setup, (f) => f.includes("+ new") && f.includes("settings"));
     const headerLine = frame.split("\n").findIndex((line) => line.includes("models") && line.includes("settings"));
     await h.setup.mockMouse.click(frame.split("\n")[headerLine]!.indexOf("models") + 1, headerLine);
-    let drawer = await waitFrame(h.setup, (f) => f.includes("models 1/3") && f.includes("system"));
+    let drawer = await waitFrame(h.setup, (f) => f.includes("models 1/3"));
 
-    const promptLine = drawer.split("\n").findIndex((line) => line.includes("prompt") && line.includes("models 1/3"));
-    assert.ok(promptLine >= 0);
-    await h.setup.mockMouse.click(drawer.split("\n")[promptLine]!.indexOf("prompt") + 1, promptLine);
+    h.setup.mockInput.pressArrow("right");
     drawer = await waitFrame(h.setup, (f) => f.includes("system prompt"));
 
     h.ctx.library.saveSkill({ name: "Terse", description: "short answers", body: "Answer in one short paragraph." });
-    h.setup.mockInput.pressKey("5");
+    h.setup.mockInput.pressArrow("right");
+    h.setup.mockInput.pressArrow("right");
+    h.setup.mockInput.pressArrow("right");
     drawer = await waitFrame(h.setup, (f) => f.includes("Terse") && f.includes("skills"));
     const skillLine = drawer.split("\n").findIndex((line) => line.includes("Terse"));
     assert.ok(skillLine >= 0);
     await h.setup.flush();
     await h.setup.mockMouse.click(drawer.split("\n")[skillLine]!.indexOf("Terse") + 1, skillLine, undefined, { delayMs: 30 });
     await waitFor(() => h.ctx.library.listSessions(10)[0]!.skillIds.length === 1);
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.library.listSessions(10)[0]!.skillIds.length === 0);
 
-    h.setup.mockInput.pressKey("t");
+    h.setup.mockInput.pressArrow("right");
     await waitFrame(h.setup, (f) => f.includes("system") && f.includes("CPU"));
+  } finally {
+    await h.close();
+  }
+});
+
+test("TUI Ctrl+K searches chats and the menu opens the command list", async () => {
+  const h = await openTui(110, 32, modelsRoute());
+  try {
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    h.setup.mockInput.pressKey("k", { ctrl: true });
+    let frame = await waitFrame(h.setup, (f) => f.includes("Search sessions"));
+    assert.match(frame, /Search session titles and message text/);
+    h.setup.mockInput.pressEscape();
+    await h.setup.flush();
+    await waitFrame(h.setup, (f) => !f.includes("Search sessions"));
+
+    frame = await waitFrame(h.setup, (f) => f.includes("menu"));
+    const headerLine = frame.split("\n").findIndex((line) => line.includes("menu"));
+    await h.setup.mockMouse.click(frame.split("\n")[headerLine]!.indexOf("menu") + 1, headerLine);
+    frame = await waitFrame(h.setup, (f) => f.includes("Commands") && f.includes("Search chats"));
+    assert.match(frame, /New chat/);
+    assert.match(frame, /Message actions/);
+  } finally {
+    await h.close();
+  }
+});
+
+test("TUI keeps the layout usable in small windows", async () => {
+  const h = await openTui(90, 28, modelsRoute());
+  try {
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    h.setup.resize(52, 16);
+    await h.setup.flush();
+    let frame = await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    assert.ok(frame.split("\n").length <= 17, `got ${frame.split("\n").length} lines`);
+
+    for (let i = 0; i < 3; i++) h.setup.mockInput.pressTab();
+    frame = await waitFrame(h.setup, (f) => f.includes("models 1/3"));
+    h.setup.mockInput.pressArrow("right");
+    frame = await waitFrame(h.setup, (f) => f.includes("system prompt"));
+
+    h.setup.resize(38, 12);
+    await h.setup.flush();
+    await h.setup.mockInput.pressArrow("right");
+    frame = await waitFrame(h.setup, (f) => f.includes("presets"));
+    assert.ok(frame.split("\n").length <= 13, `got ${frame.split("\n").length} lines`);
+    h.setup.mockInput.pressEscape();
+    await h.setup.flush();
   } finally {
     await h.close();
   }
@@ -354,7 +413,8 @@ test("TUI searches Hugging Face and shows started downloads", async () => {
       )) as typeof fetch;
 
     await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
-    h.setup.mockInput.pressKey("l", { ctrl: true });
+    await h.setup.mockInput.typeText("/hf");
+    h.setup.mockInput.pressEnter();
     await waitFrame(h.setup, (f) => f.includes("Search Hugging Face"));
     await h.setup.mockInput.typeText("tiny");
     h.setup.mockInput.pressEnter();
@@ -391,7 +451,8 @@ test("TUI lists recorded downloads and opens the model manager from there", asyn
       startedAt: Date.now() - 60_000,
       updatedAt: Date.now() - 30_000,
     });
-    h.setup.mockInput.pressKey("d", { ctrl: true });
+    await h.setup.mockInput.typeText("/downloads");
+    h.setup.mockInput.pressEnter();
     const frame = await waitFrame(h.setup, (f) => f.includes("Downloads") && f.includes("acme/older-gguf"));
     assert.match(frame, /completed/);
     const row = frame.split("\n").findIndex((line) => line.includes("acme/older-gguf"));
@@ -525,7 +586,8 @@ test("TUI model load form shows all settings on one page and submits values", as
   });
   try {
     await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
-    h.setup.mockInput.pressKey("F2");
+    await h.setup.mockInput.typeText("/models");
+    h.setup.mockInput.pressEnter();
     await waitFrame(h.setup, (f) => f.includes("Model manager") && f.includes("Test Chat Model"));
     h.setup.mockInput.pressEnter();
     let frame = await waitFrame(h.setup, (f) => f.includes("Load Test Chat Model") && f.includes("CPU Thread Pool Size"));

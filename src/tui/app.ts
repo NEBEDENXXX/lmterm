@@ -302,29 +302,9 @@ interface ParamFieldDef {
 }
 
 const KEYBINDING_LABELS: Array<[keyof TuiKeybindings, string]> = [
-  ["newSession", "New session"],
-  ["modelPicker", "Choose model"],
-  ["search", "Search sessions"],
-  ["refresh", "Refresh models"],
-  ["editLast", "Edit last message"],
+  ["newSession", "New chat"],
+  ["searchChats", "Search chats"],
   ["help", "Help"],
-  ["modelManager", "Model manager"],
-  ["presets", "Presets"],
-  ["params", "Chat parameters"],
-  ["regenerate", "Regenerate answer"],
-  ["mcp", "MCP servers"],
-  ["export", "Export chat"],
-  ["copyLast", "Copy last answer"],
-  ["settings", "Settings"],
-  ["toggleSidebar", "Toggle chat sidebar"],
-  ["toggleRight", "Toggle right panel"],
-  ["commandPalette", "Command palette"],
-  ["attach", "Attach a file"],
-  ["downloads", "Downloads"],
-  ["chooseModel", "Choose model (alt)"],
-  ["searchModels", "Search models"],
-  ["messageActions", "Message actions"],
-  ["copySelection", "Copy selection"],
 ];
 
 function keyMatchesBinding(key: KeyEvent, binding: string): boolean {
@@ -381,12 +361,9 @@ export class TuiApp {
   private textarea!: TextareaRenderable;
   private drawerBox!: BoxRenderable;
   private drawerTabsBox!: BoxRenderable;
-  private drawerModelsTab!: TextRenderable;
-  private drawerPromptTab!: TextRenderable;
-  private drawerPresetsTab!: TextRenderable;
-  private drawerMcpTab!: TextRenderable;
-  private drawerSkillsTab!: TextRenderable;
-  private drawerSystemTab!: TextRenderable;
+  private drawerPrevTab!: TextRenderable;
+  private drawerNextTab!: TextRenderable;
+  private drawerTabLabel!: TextRenderable;
   private drawerClose!: TextRenderable;
   private drawerScroll!: ScrollBoxRenderable;
   private drawerActionsBox!: BoxRenderable;
@@ -423,6 +400,9 @@ export class TuiApp {
   private pendingEditId: number | null = null;
   private readonly drafts = new Map<string, string>();
   private readonly messageRows = new Map<number, BoxRenderable>();
+  private readonly headerButtons: { id: string; width: number; element: TextRenderable }[] = [];
+  private drawerRows: { select: () => void }[] = [];
+  private drawerRowIndex = 0;
   private attachments: LoadedAttachment[] = [];
   private readonly thinkingState = new Map<string, Map<number, boolean>>();
   private animationTimer: NodeJS.Timeout | null = null;
@@ -470,7 +450,7 @@ export class TuiApp {
         writeConfigFile(this.ctx.paths, next);
       } catch {
       }
-      this.notify("Welcome. Ctrl+K opens the command palette, Tab moves between panels, F1 lists every shortcut.", "info", 9000);
+      this.notify("Welcome. Ctrl+K searches chats, / opens commands, Tab moves between panels and F1 lists every shortcut.", "info", 9000);
     }
     this.modal = new ModalHost(
       this.renderer,
@@ -631,12 +611,13 @@ export class TuiApp {
         },
       });
       this.headerBox.add(button);
+      this.headerButtons.push({ id, width: stringWidth(` ${label} `), element: button });
     };
     addHeaderAction("+ new", "new", () => void this.actionNewSession());
     addHeaderAction("chats", "chats", () => this.focusSidebar());
     addHeaderAction("models", "models", () => this.openDrawer("models"));
     addHeaderAction("settings", "settings", () => this.openSettingsModal());
-    addHeaderAction("menu", "menu", () => this.openCommandMenu());
+    addHeaderAction("menu", "menu", () => this.openCommandPalette());
     this.headerStatus = new TextRenderable(this.renderer, {
       id: "lmterm-header-status",
       content: "",
@@ -847,32 +828,36 @@ export class TuiApp {
       flexShrink: 0,
       flexDirection: "row",
     });
-    const makeDrawerTab = (id: string, action: () => void): TextRenderable => {
-      const tab = new TextRenderable(this.renderer, {
+    const makeTabArrow = (id: string, glyph: string, delta: 1 | -1): TextRenderable => {
+      const arrow = new TextRenderable(this.renderer, {
         id,
-        content: "",
+        content: plainStyled(` ${glyph} `, { fg: this.colors.muted, bold: true }),
         width: "auto",
         height: 1,
         wrapMode: "none",
         onMouseDown: (event) => {
-          if (event.button === MouseButton.LEFT) action();
+          if (event.button === MouseButton.LEFT) this.cycleDrawerTab(delta);
         },
         onMouseOver: () => {
-          tab.content = plainStyled(tab.plainText.trim(), { fg: this.colors.selectedFg, bg: this.colors.accentSoft, bold: true });
+          arrow.content = plainStyled(` ${glyph} `, { fg: this.colors.selectedFg, bg: this.colors.accentSoft, bold: true });
         },
         onMouseOut: () => {
           this.renderDrawerTabs();
         },
       });
-      this.drawerTabsBox.add(tab);
-      return tab;
+      this.drawerTabsBox.add(arrow);
+      return arrow;
     };
-    this.drawerModelsTab = makeDrawerTab("lmterm-drawer-tab-models", () => this.openDrawer("models"));
-    this.drawerPromptTab = makeDrawerTab("lmterm-drawer-tab-prompt", () => this.openDrawer("prompt"));
-    this.drawerPresetsTab = makeDrawerTab("lmterm-drawer-tab-presets", () => this.openDrawer("presets"));
-    this.drawerMcpTab = makeDrawerTab("lmterm-drawer-tab-mcp", () => this.openDrawer("mcp"));
-    this.drawerSkillsTab = makeDrawerTab("lmterm-drawer-tab-skills", () => this.openDrawer("skills"));
-    this.drawerSystemTab = makeDrawerTab("lmterm-drawer-tab-system", () => this.openDrawer("system"));
+    this.drawerPrevTab = makeTabArrow("lmterm-drawer-tab-prev", "‹", -1);
+    this.drawerTabLabel = new TextRenderable(this.renderer, {
+      id: "lmterm-drawer-tab-label",
+      content: "",
+      width: "auto",
+      height: 1,
+      wrapMode: "none",
+    });
+    this.drawerTabsBox.add(this.drawerTabLabel);
+    this.drawerNextTab = makeTabArrow("lmterm-drawer-tab-next", "›", 1);
     const spacer = new BoxRenderable(this.renderer, {
       id: "lmterm-drawer-spacer",
       flexGrow: 1,
@@ -913,9 +898,11 @@ export class TuiApp {
     this.drawerActionsBox = new BoxRenderable(this.renderer, {
       id: "lmterm-drawer-actions",
       width: "100%",
-      height: 1,
+      height: "auto",
+      minHeight: 1,
       flexShrink: 0,
       flexDirection: "row",
+      flexWrap: "wrap",
     });
     this.drawerBox.add(this.drawerActionsBox);
 
@@ -924,8 +911,8 @@ export class TuiApp {
 
   private drawerWidth(): number {
     const width = this.renderer.width || 80;
-    const configured = Math.max(36, this.ctx.config.tui.sidebarWidth);
-    return Math.min(configured, Math.max(20, width - 2));
+    const configured = Math.max(30, this.ctx.config.tui.sidebarWidth);
+    return Math.min(configured, Math.max(14, width - 2));
   }
 
   private leftWidth(): number {
@@ -971,13 +958,14 @@ export class TuiApp {
     const model = session.model ? this.models.find((item) => item.key === session.model) : undefined;
     const name = model?.display_name ?? session.model ?? "auto";
     const state = model ? (modelLoaded(model) ? "loaded" : "not loaded") : "no model selected";
+    const width = Math.max(10, (this.renderer.width || 80) - this.leftWidth() - 8);
     const parts: ChunkPart[] = [
       [" ◇ model ", { fg: c.dim }],
-      [truncate(name, 46), { fg: session.model ? c.text : c.muted, bold: true }],
+      [truncate(name, Math.max(8, Math.min(46, width - 24))), { fg: session.model ? c.text : c.muted, bold: true }],
       [`  ${state}`, { fg: model ? (modelLoaded(model) ? c.success : c.dim) : c.warning }],
     ];
     if (session.generation.reasoning) parts.push([`  · reasoning ${session.generation.reasoning}`, { fg: c.dim }]);
-    parts.push([`   click or ${this.shortcutLabel("modelPicker")} to switch`, { fg: c.dim }]);
+    if (width >= 60) parts.push(["   click to switch · /model to change it", { fg: c.dim }]);
     this.modelLine.content = styled(parts);
   }
 
@@ -988,21 +976,31 @@ export class TuiApp {
     const title = session.title || "New chat";
     const width = this.renderer.width || 80;
     const bg = { bg: c.bgAlt };
-    this.headerSession.content = plainStyled(`  ·  ${truncate(title, Math.max(6, width - 68))}`, { fg: c.muted, ...bg });
     const loadedCount = this.models.filter((m) => modelLoaded(m)).length;
     const tone = this.online ? c.success : c.error;
     const status: ChunkPart[] = [
       [" ", { ...bg }],
       [this.online ? "● online" : "○ offline", { fg: tone, bold: true, ...bg }],
     ];
-    if (this.online) {
-      status.push([` ${loadedCount}/${this.models.length} `, { fg: c.dim, ...bg }]);
-    } else if (this.headerDetail) {
-      status.push([" ", { ...bg }]);
-    } else {
-      status.push([" ", { ...bg }]);
-    }
+    if (this.online) status.push([` ${loadedCount}/${this.models.length} `, { fg: c.dim, ...bg }]);
+    else status.push([" ", { ...bg }]);
     this.headerStatus.content = styled(status);
+
+    const statusWidth = this.online ? 13 : 11;
+    const room = Math.max(0, width - 7 - statusWidth);
+    const priority = ["menu", "new", "models", "chats", "settings"];
+    let used = 0;
+    const ordered = [...this.headerButtons].sort((a, b) => priority.indexOf(a.id) - priority.indexOf(b.id));
+    for (const item of ordered) {
+      const rank = priority.indexOf(item.id);
+      const mustShow = rank <= 1 && room >= 12;
+      const fits = mustShow || used + item.width <= room;
+      item.element.visible = fits && rank >= 0;
+      if (item.element.visible) used += item.width;
+    }
+    const titleRoom = Math.max(0, room - used);
+    this.headerSession.content =
+      titleRoom > 4 ? plainStyled(`  ·  ${truncate(title, titleRoom)}`, { fg: c.muted, ...bg }) : plainStyled("", { ...bg });
   }
 
   private presetNameFor(session: Session): string | null {
@@ -1020,7 +1018,7 @@ export class TuiApp {
   }
 
   private updateStatus(): void {
-    const width = Math.max(20, this.renderer.width - 4);
+    const width = Math.max(12, (this.renderer.width || 80) - this.leftWidth() - 6);
     if (this.generating && this.draft) {
       if (this.notice) {
         this.noticeRow.content = this.paintNotice(width);
@@ -1062,14 +1060,14 @@ export class TuiApp {
       return;
     }
     if (this.pendingEditId !== null) {
-      this.noticeRow.content = plainStyled(" Editing your last message — Enter to resend, Esc to cancel", { fg: this.colors.warning });
+      this.noticeRow.content = plainStyled(` ${truncate("Editing your last message — Enter to resend, Esc to cancel", width - 1)}`, { fg: this.colors.warning });
       return;
     }
     if (!this.online && this.headerDetail) {
-      this.noticeRow.content = plainStyled(` ○ LM Studio is unreachable — ${truncate(this.headerDetail, width - 30)}`, { fg: this.colors.error });
+      this.noticeRow.content = plainStyled(` ○ LM Studio is unreachable — ${truncate(this.headerDetail, Math.max(4, width - 30))}`, { fg: this.colors.error });
       return;
     }
-    this.noticeRow.content = plainStyled(` Ctrl+K commands · / slash commands · ${this.shortcutLabel("help")} help`, { fg: this.colors.dim });
+    this.noticeRow.content = plainStyled(` ${truncate(`Ctrl+K search chats · / commands · ${this.shortcutLabel("help")} help`, width - 1)}`, { fg: this.colors.dim });
   }
 
   private notify(text: string, tone: NoticeTone = "info", ttlMs = 6000): void {
@@ -1104,6 +1102,7 @@ export class TuiApp {
 
   private openDrawer(tab: DrawerTab): void {
     if (tab === "system" && !this.ctx.config.tui.monitorPanel) return;
+    if (tab !== this.drawerTab) this.drawerRowIndex = 0;
     this.focus = tab === "models" ? "models" : "system";
     this.drawerOpen = true;
     this.drawerTab = tab;
@@ -1186,10 +1185,12 @@ export class TuiApp {
   }
 
   private cycleFocus(dir: 1 | -1): void {
+    const drawerFocused = this.drawerOpen && this.focus !== "input" && this.focus !== "transcript" && this.focus !== "sessions";
     const order: PanelFocus[] = ["input", "transcript", "sessions", "models"];
-    const idx = order.indexOf(this.focus);
+    const idx = order.indexOf(drawerFocused ? "models" : this.focus);
     const next = idx < 0 ? (dir > 0 ? "input" : "models") : order[(idx + dir + order.length) % order.length]!;
-    this.setFocus(next);
+    if (next === "models") this.openDrawer(this.drawerTab);
+    else this.setFocus(next);
   }
 
   private syncModelIndexToSession(): void {
@@ -1205,11 +1206,12 @@ export class TuiApp {
   }
 
   private renderDrawerTabs(): void {
-    if (!this.drawerModelsTab || !this.drawerSystemTab) return;
+    if (!this.drawerTabLabel || !this.drawerPrevTab || !this.drawerNextTab) return;
     const c = this.colors;
-    const active = this.drawerTab;
+    const order = this.drawerTabOrder();
+    const active = order.includes(this.drawerTab) ? this.drawerTab : order[0]!;
     const loadedCount = this.models.filter((m) => modelLoaded(m)).length;
-    const labels: Record<Exclude<DrawerTab, never>, string> = {
+    const labels: Record<DrawerTab, string> = {
       models: `models ${loadedCount}/${this.models.length}`,
       prompt: "prompt",
       presets: "presets",
@@ -1217,34 +1219,16 @@ export class TuiApp {
       skills: "skills",
       system: "system",
     };
-    const tabs: { id: DrawerTab; element: TextRenderable }[] = [
-      { id: "models", element: this.drawerModelsTab },
-      { id: "system", element: this.drawerSystemTab },
-      { id: "prompt", element: this.drawerPromptTab },
-      { id: "presets", element: this.drawerPresetsTab },
-      { id: "mcp", element: this.drawerMcpTab },
-      { id: "skills", element: this.drawerSkillsTab },
-    ];
-    // keep models and system always reachable, then add the rest while they fit
-    const room = Math.max(10, this.drawerWidth() - 6);
-    let used = 0;
-    for (const tab of tabs) {
-      if (tab.id === "system" && !this.ctx.config.tui.monitorPanel) {
-        tab.element.visible = false;
-        continue;
-      }
-      const width = stringWidth(labels[tab.id]) + 2;
-      const mustShow = tab.id === "models" || (tab.id === "system" && this.ctx.config.tui.monitorPanel);
-      const fits = mustShow || used + width <= room;
-      tab.element.visible = fits;
-      if (!fits) continue;
-      used += width;
-      tab.element.content = plainStyled(` ${labels[tab.id]} `, {
-        fg: active === tab.id ? c.selectedFg : c.muted,
-        bg: active === tab.id ? c.accentSoft : c.panel,
-        bold: active === tab.id,
-      });
-    }
+    const index = order.indexOf(active) + 1;
+    const room = Math.max(4, this.drawerWidth() - 11);
+    const count = `${index}/${order.length}`;
+    const label = truncate(labels[active], count.length + 2 <= room ? room - count.length - 1 : room);
+    this.drawerTabLabel.content = styled([
+      [` ${label} `, { fg: c.selectedFg, bg: c.accentSoft, bold: true }],
+      ...(count.length + label.length + 3 <= room ? ([[` ${count} `, { fg: c.dim }]] as ChunkPart[]) : []),
+    ]);
+    this.drawerPrevTab.content = plainStyled(" ‹ ", { fg: c.muted, bold: true });
+    this.drawerNextTab.content = plainStyled(" › ", { fg: c.muted, bold: true });
   }
 
   private addDrawerAction(label: string, id: string, action: () => void): void {
@@ -1278,6 +1262,7 @@ export class TuiApp {
     this.drawerBox.borderColor = this.focus === "input" ? c.border : c.borderFocus;
     clearChildren(this.drawerScroll);
     clearChildren(this.drawerActionsBox);
+    this.drawerRows = [];
     if (!this.drawerOpen) return;
     const inner = Math.max(8, width - 4);
     if (this.drawerTab === "models") this.renderModelsDrawer(inner);
@@ -1427,13 +1412,23 @@ export class TuiApp {
       } catch {
       }
     }
+    const room = this.leftWidth();
     this.addSidebarAction("+", "new", () => void this.actionNewSession());
-    this.addSidebarAction("find", "search", () => this.openSearchModal());
-    this.addSidebarAction("dir", "folder", () => this.promptCreateFolder());
-    this.addSidebarAction("move", "move", () => this.promptMoveSession());
-    this.addSidebarAction("pin", "pin", () => this.toggleSelectedPin());
-    this.addSidebarAction("ren", "rename", () => this.promptRenameSelected());
-    this.addSidebarAction("del", "delete", () => this.promptDeleteSelected());
+    if (room >= 38) {
+      this.addSidebarAction("find", "search", () => this.openSearchModal());
+      this.addSidebarAction("dir", "folder", () => this.promptCreateFolder());
+      this.addSidebarAction("move", "move", () => this.promptMoveSession());
+      this.addSidebarAction("pin", "pin", () => this.toggleSelectedPin());
+      this.addSidebarAction("ren", "rename", () => this.promptRenameSelected());
+      this.addSidebarAction("del", "delete", () => this.promptDeleteSelected());
+    } else if (room >= 24) {
+      this.addSidebarAction("⌕", "search", () => this.openSearchModal());
+      this.addSidebarAction("▸", "folder", () => this.promptCreateFolder());
+      this.addSidebarAction("→", "move", () => this.promptMoveSession());
+      this.addSidebarAction("★", "pin", () => this.toggleSelectedPin());
+      this.addSidebarAction("✎", "rename", () => this.promptRenameSelected());
+      this.addSidebarAction("×", "delete", () => this.promptDeleteSelected());
+    }
     this.addSidebarAction("‹", "narrow", () => this.resizeSidebar(-4));
     this.addSidebarAction("›", "wider", () => this.resizeSidebar(4));
   }
@@ -1696,22 +1691,27 @@ export class TuiApp {
 
   private addDrawerRow(id: string, text: string, options: { fg: string; bold?: boolean }, onClick: () => void): TextRenderable {
     const c = this.colors;
+    const index = this.drawerRows.length;
+    this.drawerRows.push({ select: onClick });
+    const selected = this.drawerTab !== "models" && this.drawerTab !== "system" && this.focus === "system" && index === this.drawerRowIndex;
+    const normal = selected ? plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true }) : plainStyled(text, options);
     const row = new TextRenderable(this.renderer, {
       id: `lmterm-drawer-row-${id}`,
-      content: plainStyled(text, options),
+      content: normal,
       width: "100%",
       height: 1,
       wrapMode: "none",
       onMouseDown: (event) => {
         if (event.button !== MouseButton.LEFT) return;
         event.stopPropagation();
+        this.drawerRowIndex = index;
         onClick();
       },
       onMouseOver: () => {
         row.content = plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
       },
       onMouseOut: () => {
-        row.content = plainStyled(text, options);
+        row.content = normal;
       },
     });
     this.drawerScroll.add(row);
@@ -2291,13 +2291,12 @@ export class TuiApp {
     }
 
     if (this.drawerOpen && this.focus !== "input" && plain) {
-      const order = this.drawerTabOrder();
-      if (/^[1-9]$/.test(name) && order[Number(name) - 1]) {
+      if (name === "left") {
         key.preventDefault();
-        this.openDrawer(order[Number(name) - 1]!);
+        this.cycleDrawerTab(-1);
         return;
       }
-      if (name === "t") {
+      if (name === "right") {
         key.preventDefault();
         this.cycleDrawerTab(1);
         return;
@@ -2305,86 +2304,36 @@ export class TuiApp {
     }
     if (this.focus === "transcript") {
       const message = this.messages[this.transcriptIndex];
-      if (name === "up" || (plain && name === "k")) {
+      if (name === "up") {
         key.preventDefault();
         this.moveTranscriptSelection(-1);
-      } else if (name === "down" || (plain && name === "j")) {
+      } else if (name === "down") {
         key.preventDefault();
         this.moveTranscriptSelection(1);
       } else if (name === "return" || name === "kpenter" || name === "linefeed") {
         key.preventDefault();
         if (message) this.openMessageActionMenu(message);
-      } else if (plain && message) {
-        if (name === "t" && message.reasoning.trim()) {
-          key.preventDefault();
-          this.toggleThinking(message.id);
-        } else if (name === "c") {
-          key.preventDefault();
-          this.copyText(message.content || message.reasoning, "Message copied");
-        } else if (name === "e") {
-          key.preventDefault();
-          this.beginEditMessage(message);
-        } else if (name === "g") {
-          key.preventDefault();
-          this.regenerateFromMessage(message);
-        } else if (name === "b") {
-          key.preventDefault();
-          this.branchFromMessage(message);
-        } else if (name === "d") {
-          key.preventDefault();
-          this.confirmDeleteFromMessage(message);
-        }
       }
       return;
     }
     if (this.focus === "sessions") {
-      if (name === "up" || (plain && name === "k")) {
+      if (name === "up") {
         key.preventDefault();
         this.moveSessionSelection(-1);
-      } else if (name === "down" || (plain && name === "j")) {
+      } else if (name === "down") {
         key.preventDefault();
         this.moveSessionSelection(1);
       } else if (name === "return" || name === "kpenter" || name === "linefeed") {
         key.preventDefault();
         this.openSelectedSession();
-      } else if (plain && name === "n") {
-        key.preventDefault();
-        void this.actionNewSession();
-      } else if (plain && name === "r") {
-        key.preventDefault();
-        this.promptRenameSelected();
-      } else if (plain && name === "d") {
-        key.preventDefault();
-        this.promptDeleteSelected();
-      } else if (plain && name === "f") {
-        key.preventDefault();
-        this.promptCreateFolder();
-      } else if (plain && name === "m") {
-        key.preventDefault();
-        this.promptMoveSession();
-      } else if (plain && name === "p") {
-        key.preventDefault();
-        this.toggleSelectedPin();
-      } else if (plain && name === "s") {
-        key.preventDefault();
-        this.cycleSortMode();
-      } else if (plain && name === "/") {
-        key.preventDefault();
-        this.openSearchModal();
-      } else if (plain && (name === "[" || name === "-")) {
-        key.preventDefault();
-        this.resizeSidebar(-4);
-      } else if (plain && (name === "]" || name === "=" || name === "+")) {
-        key.preventDefault();
-        this.resizeSidebar(4);
       }
       return;
     }
     if (this.focus === "models") {
-      if (name === "up" || (plain && name === "k")) {
+      if (name === "up") {
         key.preventDefault();
         this.moveModelSelection(-1);
-      } else if (name === "down" || (plain && name === "j")) {
+      } else if (name === "down") {
         key.preventDefault();
         this.moveModelSelection(1);
       } else if (name === "return" || name === "kpenter" || name === "linefeed") {
@@ -2394,10 +2343,23 @@ export class TuiApp {
       return;
     }
     if (this.focus === "system") {
-      if (name === "up" || (plain && name === "k")) {
+      if (this.drawerTab !== "system" && this.drawerRows.length > 0) {
+        if (name === "up") {
+          key.preventDefault();
+          this.drawerRowIndex = clamp(this.drawerRowIndex - 1, 0, this.drawerRows.length - 1);
+          this.renderDrawer();
+        } else if (name === "down") {
+          key.preventDefault();
+          this.drawerRowIndex = clamp(this.drawerRowIndex + 1, 0, this.drawerRows.length - 1);
+          this.renderDrawer();
+        } else if (name === "return" || name === "kpenter" || name === "linefeed") {
+          key.preventDefault();
+          this.drawerRows[this.drawerRowIndex]?.select();
+        }
+      } else if (name === "up") {
         key.preventDefault();
         this.drawerScroll?.scrollBy(-1);
-      } else if (name === "down" || (plain && name === "j")) {
+      } else if (name === "down") {
         key.preventDefault();
         this.drawerScroll?.scrollBy(1);
       }
@@ -2489,14 +2451,17 @@ export class TuiApp {
 
   private openHelpModal(): void {
     const lines = [
-      "CHAT",
+      "KEYS",
       "  Enter              Send the message",
       "  Shift+Enter        Insert a newline",
-      `  ${this.shortcutLabel("editLast")}             Edit the last user message`,
-      `  ${this.shortcutLabel("regenerate")}                 Regenerate the last response`,
-      "  Esc                Cancel generation, leave edit mode, or return focus to the input",
+      "  Up on empty input  Edit your last message",
+      "  Tab / Shift+Tab    Move focus: input → transcript → chat sidebar → right panel",
+      `  ${this.shortcutLabel("searchChats").padEnd(18)}Search chats by title or message text`,
+      `  ${this.shortcutLabel("newSession").padEnd(18)}New chat`,
+      `  ${this.shortcutLabel("help").padEnd(18)}This help`,
+      "  Esc                Close the panel or cancel generation",
       "  Ctrl+C             Cancel generation; press twice within 2s to quit",
-      "  /                  Slash commands: opens a palette; ↑/↓ select, Tab complete, Enter run",
+      "  /                  Slash commands (up/down pick, Tab complete, Enter run)",
       "",
       "SLASH COMMANDS",
       "  /help /new /model [name] /models /load [model] /unload [model]",
@@ -2504,41 +2469,34 @@ export class TuiApp {
       "  /system [prompt] /reasoning <mode> /status /sessions /search [query]",
       "  /rename [title] /delete /export [path] /copy /mcp /settings /refresh /quit",
       "  /folder [name] /move [folder] /pin /sort [updated|created|title] /skills",
-      "  /message /thinking [n] /branch [n] /palette",
+      "  /attach <path> /detach /message /thinking [n] /branch [n] /palette",
       "  /server status | /server start | /server stop",
       "",
-      "NAVIGATION",
-      "  Tab / Shift+Tab    Cycle focus: input → transcript → chat sidebar → models",
-      "  Header buttons     + new, chats, models, settings, menu (mouse clickable)",
-      "  Left sidebar       Click a chat to open it, a folder to collapse it, the header to re-sort",
-      "                     Buttons: new, find, dir, move, pin, ren, del · keys: n / f m p r d s /",
-      "  Right panel        Tabs: models · prompt · presets · mcp · skills · system (click or press 1-6)",
-      "  Right-click a message  Copy, edit, branch, regenerate or delete it",
-      "  Transcript focus   j/k or ↑/↓ pick a message · Enter actions · t thinking · c copy",
-      "                     e edit · g regenerate · b branch · d delete · Ctrl+Shift+C copies a mouse selection",
-      `  Attachments        ${this.shortcutLabel("attach")} attach a file · click a chip to remove it · /attach <path>`,
-      "  ↑ / ↓ or j / k     Move in the open drawer list",
-      "  PgUp / PgDn        Scroll the transcript · mouse wheel scrolls chats and system too",
-      ...this.actions().map((action) => {
-        const binding = action.binding ? this.shortcutLabel(action.binding) : "";
-        return `  ${binding.padEnd(16)} ${action.description}`;
-      }),
+      "PANELS",
+      "  Left / Right       Switch right-panel tabs (prompt, presets, mcp, skills, system, models)",
+      "  Up / Down          Move through the rows of the focused panel",
+      "  Enter              Open, apply or toggle the selected row",
+      "  Tab                Leave the panel and return to the input",
+      "  Esc                Close the panel",
+      "  Everything else, including settings and downloads, lives in the slash menu or the menu button.",
       "",
-      "CHAT SIDEBAR",
-      "  Enter open a chat or fold a folder · n new · r rename · d delete · f new folder",
-      "  m move to a folder · p pin · s sort · / search · [ ] resize · Ctrl+B hide the sidebar",
+      "MESSAGES",
+      "  Click or right-click a message for its actions",
+      "  Transcript focus: up/down pick a message · Enter opens its actions",
+      "  Drag with the mouse, then Ctrl+Shift+C copies the selection (OSC 52)",
       "",
-      "MODELS DRAWER",
-      `  Click or Enter use the highlighted model for this session · ${this.shortcutLabel("modelManager")} manage models`,
-      `  ${this.shortcutLabel("searchModels")} search Hugging Face · ${this.shortcutLabel("downloads")} downloads center · hf / downloads buttons below`,
+      "MOUSE",
+      "  Header buttons: + new, chats, models, settings, menu",
+      "  Sidebar: click a chat to open it, a folder to fold it, the header to re-sort",
+      "  Sidebar buttons: add, find, folder, move, pin, rename, delete, and the two width arrows",
       "",
       "MODEL MANAGER",
       "  Enter load (unloaded) or unload (loaded) · d download a model · r refresh",
       "  Loading an unloaded model opens one page with all supported load settings.",
-      "  Use ↑/↓ or click a row, ←/→ or click a toggle, and click Load Model or press Enter.",
+      "  Use up/down or click a row, left/right or click a toggle, then Load Model or Enter.",
       "  CPU Thread Pool Size is shown for reference; LM Studio's API and lms CLI do not expose it.",
       "  GPU offload is applied with the official lms CLI (--gpu), because LM Studio's REST API has no offload field.",
-      "  Flash attention, KV cache offload, eval batch size and num experts are only offered when supported by the model.",
+      "  Flash attention, KV cache offload, eval batch size and num experts are offered only when the model supports them.",
       "",
       "PRESETS",
       "  Enter apply · n new from current session · u overwrite · d delete · e export · i import",
@@ -2552,6 +2510,9 @@ export class TuiApp {
       "  Plugin servers are discovered read-only from LM Studio's mcp.json.",
       "  Secrets are stored as environment variable references; values are resolved only at request time and never logged.",
       "  LM Studio must have MCP enabled, and per-request (ephemeral) MCP allowed for ephemeral servers.",
+      "",
+      "SKILLS",
+      "  Enter toggle for this session · n new · e edit · d delete",
       "",
       "API NOTES",
       "  Stateful chat uses /api/v1/chat with store:true and previous_response_id.",
@@ -2829,6 +2790,9 @@ export class TuiApp {
           await this.startDownload(this.unquoteSlashArg(args));
         },
       },
+      { name: "downloads", aliases: ["dl"], description: "Show recent model downloads", run: () => this.openDownloadsCenter() },
+      { name: "hf", args: "[query]", aliases: ["huggingface"], description: "Search Hugging Face for models", run: (args) => args ? void this.runHfSearch(this.unquoteSlashArg(args)) : this.openHfSearch() },
+      { name: "sidebar", description: "Show or hide the chat sidebar", run: () => this.toggleSidebar() },
       {
         name: "preset", args: "[name]", aliases: ["presets"], description: "List, choose or apply a preset",
         run: (args) => {
@@ -3285,7 +3249,7 @@ export class TuiApp {
       this.attachBox.add(
         new TextRenderable(this.renderer, {
           id: "lmterm-attach-empty",
-          content: plainStyled(`  ${this.shortcutLabel("attach")} attach a file`, { fg: c.dim }),
+          content: plainStyled("  /attach <path> to add a file", { fg: c.dim }),
           width: "auto",
           height: 1,
           wrapMode: "none",
@@ -3296,8 +3260,14 @@ export class TuiApp {
       );
       return;
     }
+    const budget = Math.max(12, (this.renderer.width || 80) - this.leftWidth() - 10);
+    let used = 0;
+    let shown = 0;
     this.attachments.forEach((item, index) => {
       const label = `${item.ref.kind === "image" ? "img" : "txt"} ${item.ref.name} ×`;
+      if (used + stringWidth(label) + 2 > budget - 7) return;
+      used += stringWidth(label) + 2;
+      shown += 1;
       const chip = new TextRenderable(this.renderer, {
         id: `lmterm-attach-${item.ref.id}`,
         content: plainStyled(` ${label} `, { fg: c.accent, bg: c.panel }),
@@ -3319,6 +3289,17 @@ export class TuiApp {
       });
       this.attachBox.add(chip);
     });
+    if (shown < this.attachments.length) {
+      this.attachBox.add(
+        new TextRenderable(this.renderer, {
+          id: "lmterm-attach-more",
+          content: plainStyled(` +${this.attachments.length - shown} `, { fg: c.dim }),
+          width: "auto",
+          height: 1,
+          wrapMode: "none",
+        }),
+      );
+    }
     this.attachBox.add(
       new TextRenderable(this.renderer, {
         id: "lmterm-attach-clear",
@@ -3507,7 +3488,7 @@ export class TuiApp {
     const selectedIndex = Math.max(0, items.findIndex((i) => i.id === current));
     this.openListModal({
       title: "Select chat model",
-      subtitle: this.online ? "Used for this session; an unloaded model loads on the next message" : `LM Studio is offline — press ${this.shortcutLabel("refresh")} to retry`,
+      subtitle: this.online ? "Used for this session; an unloaded model loads on the next message" : "LM Studio is offline — use /refresh to retry",
       items,
       selectedIndex,
       maxVisible: 12,
@@ -3936,22 +3917,16 @@ export class TuiApp {
 
   private actions(): AppAction[] {
     return [
-      {
-        id: "command-palette",
-        label: "Command palette",
-        description: "Search and run any action",
-        group: "General",
-        binding: "commandPalette",
-        run: () => this.openCommandPalette(),
-      },
-      { id: "new-session", label: "New session", description: "Start a fresh chat", group: "Chat", binding: "newSession", run: () => this.actionNewSession() },
-      { id: "edit-last", label: "Edit last message", description: "Rewrite the last user message", group: "Chat", binding: "editLast", run: () => this.actionEditLast() },
-      { id: "regenerate", label: "Regenerate", description: "Ask again with the same prompt", group: "Chat", binding: "regenerate", run: () => this.actionRegenerate() },
-      { id: "copy-last", label: "Copy last answer", description: "Copy the last assistant message", group: "Chat", binding: "copyLast", run: () => this.actionCopyLast() },
-      { id: "message-actions", label: "Message actions", description: "Copy, edit, delete, branch or regenerate a message", group: "Chat", binding: "messageActions", run: () => this.actionMessageActions() },
-      { id: "copy-selection", label: "Copy selection", description: "Copy text selected with the mouse", group: "Chat", binding: "copySelection", run: () => this.actionCopySelection() },
-      { id: "sessions", label: "Toggle chat sidebar", description: "Show or hide the chat list", group: "Chat", binding: "toggleSidebar", run: () => this.toggleSidebar() },
-      { id: "toggle-right", label: "Toggle right panel", description: "Show or hide the right panel", group: "Chat", binding: "toggleRight", run: () => this.toggleRightPanel() },
+      { id: "search-chats", label: "Search chats", description: "Find a chat by title or message text", group: "General", binding: "searchChats", run: () => this.openSearchModal() },
+      { id: "command-palette", label: "Commands", description: "Run any action from one list", group: "General", run: () => this.openCommandPalette() },
+      { id: "new-session", label: "New chat", description: "Start a fresh chat", group: "Chat", binding: "newSession", run: () => this.actionNewSession() },
+      { id: "edit-last", label: "Edit last message", description: "Rewrite the last user message", group: "Chat", run: () => this.actionEditLast() },
+      { id: "regenerate", label: "Regenerate", description: "Ask again with the same prompt", group: "Chat", run: () => this.actionRegenerate() },
+      { id: "copy-last", label: "Copy last answer", description: "Copy the last assistant message", group: "Chat", run: () => this.actionCopyLast() },
+      { id: "message-actions", label: "Message actions", description: "Copy, edit, delete, branch or regenerate a message", group: "Chat", run: () => this.actionMessageActions() },
+      { id: "copy-selection", label: "Copy selection", description: "Copy text selected with the mouse", group: "Chat", run: () => this.actionCopySelection() },
+      { id: "sessions", label: "Toggle chat sidebar", description: "Show or hide the chat list", group: "Chat", run: () => this.toggleSidebar() },
+      { id: "toggle-right", label: "Toggle right panel", description: "Show or hide the right panel", group: "Chat", run: () => this.toggleRightPanel() },
       { id: "panel-prompt", label: "Right panel: prompt", description: "System prompt, preset and parameters", group: "Chat", run: () => this.openDrawer("prompt") },
       { id: "panel-presets", label: "Right panel: presets", description: "Apply a saved preset", group: "Chat", run: () => this.openDrawer("presets") },
       { id: "panel-mcp", label: "Right panel: MCP", description: "Servers enabled for this chat", group: "Chat", run: () => this.openDrawer("mcp") },
@@ -3959,21 +3934,20 @@ export class TuiApp {
       { id: "panel-system", label: "Right panel: system", description: "CPU, RAM, GPU and LM Studio status", group: "Chat", run: () => this.openDrawer("system") },
       { id: "sidebar-narrow", label: "Narrow chat sidebar", description: "Make the chat list a bit narrower", group: "Chat", run: () => this.resizeSidebar(-4) },
       { id: "sidebar-wider", label: "Widen chat sidebar", description: "Make the chat list a bit wider", group: "Chat", run: () => this.resizeSidebar(4) },
-      { id: "search", label: "Search sessions", description: "Search titles and message text", group: "Chat", binding: "search", run: () => this.openSearchModal() },
-      { id: "export", label: "Export chat", description: "Save this chat as Markdown", group: "Chat", binding: "export", run: () => this.openExportModal() },
-      { id: "model-picker", label: "Choose model", description: "Pick the model for this session", group: "Models", binding: "modelPicker", run: () => this.openModelPicker() },
-      { id: "choose-model", label: "Choose model (alt)", description: "Pick the model with the secondary shortcut", group: "Models", binding: "chooseModel", run: () => this.openModelPicker() },
-      { id: "search-models", label: "Search Hugging Face", description: "Find models on Hugging Face and download them through LM Studio", group: "Models", binding: "searchModels", run: () => this.openHfSearch() },
-      { id: "downloads", label: "Downloads", description: "Recent model downloads and their progress", group: "Models", binding: "downloads", run: () => this.openDownloadsCenter() },
-      { id: "attach", label: "Attach file", description: "Attach a text file or an image to the next message", group: "Chat", binding: "attach", run: () => this.promptAttachFile() },
+      { id: "search", label: "Search chats", description: "Search titles and message text", group: "Chat", run: () => this.openSearchModal() },
+      { id: "export", label: "Export chat", description: "Save this chat as Markdown", group: "Chat", run: () => this.openExportModal() },
+      { id: "model-picker", label: "Choose model", description: "Pick the model for this session", group: "Models", run: () => this.openModelPicker() },
+      { id: "search-models", label: "Search Hugging Face", description: "Find models on Hugging Face and download them through LM Studio", group: "Models", run: () => this.openHfSearch() },
+      { id: "downloads", label: "Downloads", description: "Recent model downloads and their progress", group: "Models", run: () => this.openDownloadsCenter() },
+      { id: "attach", label: "Attach file", description: "Attach a text file or an image to the next message", group: "Chat", run: () => this.promptAttachFile() },
       { id: "detach-all", label: "Clear attachments", description: "Remove every file waiting to be sent", group: "Chat", run: () => this.clearAttachments() },
-      { id: "model-manager", label: "Model manager", description: "Load, unload and download models", group: "Models", binding: "modelManager", run: () => this.openModelManager() },
-      { id: "refresh", label: "Refresh models", description: "Reconnect to LM Studio and reload the list", group: "Models", binding: "refresh", run: () => void this.refreshModels({ announce: true }) },
-      { id: "presets", label: "Presets", description: "Apply or manage saved presets", group: "Settings", binding: "presets", run: () => this.openPresetsModal() },
-      { id: "params", label: "Chat parameters", description: "Generation settings and system prompt", group: "Settings", binding: "params", run: () => this.openParamsModal() },
-      { id: "mcp", label: "MCP servers", description: "Choose tools for this session", group: "Settings", binding: "mcp", run: () => this.openMcpModal() },
+      { id: "model-manager", label: "Model manager", description: "Load, unload and download models", group: "Models", run: () => this.openModelManager() },
+      { id: "refresh", label: "Refresh models", description: "Reconnect to LM Studio and reload the list", group: "Models", run: () => void this.refreshModels({ announce: true }) },
+      { id: "presets", label: "Presets", description: "Apply or manage saved presets", group: "Settings", run: () => this.openPresetsModal() },
+      { id: "params", label: "Chat parameters", description: "Generation settings and system prompt", group: "Settings", run: () => this.openParamsModal() },
+      { id: "mcp", label: "MCP servers", description: "Choose tools for this session", group: "Settings", run: () => this.openMcpModal() },
       { id: "skills", label: "Skills", description: "Local instructions attached to this session", group: "Settings", run: () => this.openSkillsModal() },
-      { id: "settings", label: "Settings", description: "Appearance, interface and shortcuts", group: "Settings", binding: "settings", run: () => this.openSettingsModal() },
+      { id: "settings", label: "Settings", description: "Appearance, interface and shortcuts", group: "Settings", run: () => this.openSettingsModal() },
       { id: "help", label: "Help", description: "Show shortcuts and commands", group: "General", binding: "help", run: () => this.openHelpModal() },
     ];
   }
@@ -3995,8 +3969,8 @@ export class TuiApp {
     if (this.modal?.isOpen) return;
     const actions = this.actions().filter((action) => action.id !== "command-palette");
     this.openListModal({
-      title: "Command palette",
-      subtitle: "Every action has a shortcut, a command and a click target",
+      title: "Commands",
+      subtitle: "Run anything from here · chats are in Ctrl+K · slash commands work too",
       items: actions.map((action) => ({
         id: action.id,
         label: action.label,
@@ -4406,10 +4380,6 @@ export class TuiApp {
       },
       onCancel: () => this.openCustomThemeSettings(name),
     });
-  }
-
-  private openCommandMenu(): void {
-    this.openCommandPalette();
   }
 
   private openParamsModal(): void {

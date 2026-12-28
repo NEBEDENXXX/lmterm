@@ -36,7 +36,7 @@ export function registerPresets(program: Command): void {
           return;
         }
         if (list.length === 0) {
-          out.print("No presets yet. Create one with `lmterm presets create <name> --from-session <id>` or from the TUI (F3).");
+          out.print("No presets yet. Create one with `lmterm presets create <name> --from-session <id>` or from the TUI (/preset).");
           return;
         }
         out.table(list, [

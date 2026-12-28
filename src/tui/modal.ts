@@ -220,12 +220,12 @@ export class ModalHost {
 
   private panelWidth(): number {
     const width = this.ctx.width || 80;
-    return Math.max(24, Math.min(width - 4, 80));
+    return Math.max(12, Math.min(Math.max(12, width - 2), 80));
   }
 
   private innerWidth(): number {
     // Reserve the panel border (2) and horizontal padding (2).
-    return Math.max(8, this.panelWidth() - 4);
+    return Math.max(4, this.panelWidth() - 4);
   }
 
   private invoke(fn: AnyCallback): void {

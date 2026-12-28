@@ -144,7 +144,7 @@ export function registerMcp(program: Command): void {
         }
         out.print("");
         out.labeled("Tool permission", ctx.config.mcpPolicy === "confirm" ? "confirm — the TUI asks before enabling MCP for a session" : "configured — enabling MCP in the UI does not ask again");
-        out.labeled("Enabled per chat", "use `lmterm mcp enable <server> --session <session>` or F6 in the TUI");
+        out.labeled("Enabled per chat", "use `lmterm mcp enable <server> --session <session>` or the /mcp command in the TUI");
       } finally {
         closeContext(ctx);
       }
