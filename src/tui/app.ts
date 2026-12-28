@@ -1220,15 +1220,18 @@ export class TuiApp {
       system: "system",
     };
     const index = order.indexOf(active) + 1;
-    const room = Math.max(4, this.drawerWidth() - 11);
+    const width = this.drawerWidth();
+    const compact = width < 24;
+    const room = Math.max(1, width - (compact ? 8 : 11));
     const count = `${index}/${order.length}`;
-    const label = truncate(labels[active], count.length + 2 <= room ? room - count.length - 1 : room);
+    const label = truncate(labels[active], room);
     this.drawerTabLabel.content = styled([
-      [` ${label} `, { fg: c.selectedFg, bg: c.accentSoft, bold: true }],
-      ...(count.length + label.length + 3 <= room ? ([[` ${count} `, { fg: c.dim }]] as ChunkPart[]) : []),
+      [`${compact ? "" : " "}${label}${compact ? "" : " "}`, { fg: c.selectedFg, bg: c.accentSoft, bold: true }],
+      ...(!compact && count.length + label.length + 3 <= room ? ([[` ${count} `, { fg: c.dim }]] as ChunkPart[]) : []),
     ]);
-    this.drawerPrevTab.content = plainStyled(" ‹ ", { fg: c.muted, bold: true });
-    this.drawerNextTab.content = plainStyled(" › ", { fg: c.muted, bold: true });
+    this.drawerPrevTab.content = plainStyled(compact ? "‹" : " ‹ ", { fg: c.muted, bold: true });
+    this.drawerNextTab.content = plainStyled(compact ? "›" : " › ", { fg: c.muted, bold: true });
+    this.drawerClose.visible = !compact;
   }
 
   private addDrawerAction(label: string, id: string, action: () => void): void {
