@@ -10,6 +10,11 @@ on:
         description: "Release tag to publish (for example v0.1.0)"
         required: true
         type: string
+      dry_run:
+        description: "Build and test release artifacts without publishing a GitHub Release"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: release-${{ inputs.version || github.ref_name }}
@@ -107,6 +112,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [build]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

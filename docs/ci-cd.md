@@ -52,7 +52,7 @@ Failure reporting:
 Triggers:
 
 - Push of a tag matching `v*`.
-- `workflow_dispatch` with a required `version` input (for example `v0.1.0`).
+- `workflow_dispatch` with a required `version` input (for example `v0.1.0`) and an optional `dry_run` boolean that builds and tests both platforms without publishing a GitHub Release.
 
 The workflow is intentionally split so Linux and Windows are built and verified separately before anything is published:
 
@@ -85,7 +85,7 @@ The tarball is a standard npm package (installable with `npm install -g ./lmterm
    git tag v0.1.0
    git push origin main --tags
    ```
-   Or use Actions → Release → Run workflow with `version: v0.1.0`. The workflow tag check requires the input to match the version already committed on the selected branch.
+   Or use Actions → Release → Run workflow with `version: v0.1.0`. The workflow tag check requires the input to match the version already committed on the selected branch. Set `dry_run: true` to verify both platform builds without creating the release.
 4. Watch the run:
    ```sh
    gh run list --workflow release.yml
