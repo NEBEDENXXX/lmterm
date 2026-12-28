@@ -77,7 +77,7 @@ import stringWidth from "string-width";
 type NoticeTone = "info" | "success" | "warning" | "error";
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 type PanelFocus = "input" | "transcript" | "sessions" | "models" | "system";
-type DrawerTab = "models" | "system";
+type DrawerTab = "models" | "prompt" | "presets" | "mcp" | "skills" | "system";
 
 interface NoticeState {
   text: string;
@@ -153,6 +153,37 @@ const MODEL_TYPE_LABEL: Record<string, string> = { llm: "LLM", embedding: "Embed
 function clockTime(ms: number): string {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function wrapText(text: string, width: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const words = clean.split(" ");
+  const lines: string[] = [];
+  let line = "";
+  for (const word of words) {
+    const next = line ? `${line} ${word}` : word;
+    if (stringWidth(next) <= width) {
+      line = next;
+      continue;
+    }
+    if (line) lines.push(line);
+    line = word.length > width ? truncate(word, width) : word;
+  }
+  if (line) lines.push(line);
+  return lines.join("\n");
+}
+
+function wrapRows(text: string, width: number, limit: number): { index: number; text: string }[] {
+  const out: { index: number; text: string }[] = [];
+  for (const paragraph of text.split("\n")) {
+    for (const line of wrapText(paragraph, width).split("\n")) {
+      if (out.length >= limit) return out;
+      out.push({ index: out.length, text: line });
+    }
+  }
+  if (out.length === 0) out.push({ index: 0, text: "" });
+  return out;
 }
 
 function clipLine(text: string, width: number): string {
@@ -342,6 +373,10 @@ export class TuiApp {
   private drawerBox!: BoxRenderable;
   private drawerTabsBox!: BoxRenderable;
   private drawerModelsTab!: TextRenderable;
+  private drawerPromptTab!: TextRenderable;
+  private drawerPresetsTab!: TextRenderable;
+  private drawerMcpTab!: TextRenderable;
+  private drawerSkillsTab!: TextRenderable;
   private drawerSystemTab!: TextRenderable;
   private drawerClose!: TextRenderable;
   private drawerScroll!: ScrollBoxRenderable;
@@ -805,6 +840,10 @@ export class TuiApp {
       return tab;
     };
     this.drawerModelsTab = makeDrawerTab("lmterm-drawer-tab-models", () => this.openDrawer("models"));
+    this.drawerPromptTab = makeDrawerTab("lmterm-drawer-tab-prompt", () => this.openDrawer("prompt"));
+    this.drawerPresetsTab = makeDrawerTab("lmterm-drawer-tab-presets", () => this.openDrawer("presets"));
+    this.drawerMcpTab = makeDrawerTab("lmterm-drawer-tab-mcp", () => this.openDrawer("mcp"));
+    this.drawerSkillsTab = makeDrawerTab("lmterm-drawer-tab-skills", () => this.openDrawer("skills"));
     this.drawerSystemTab = makeDrawerTab("lmterm-drawer-tab-system", () => this.openDrawer("system"));
     const spacer = new BoxRenderable(this.renderer, {
       id: "lmterm-drawer-spacer",
@@ -1044,6 +1083,19 @@ export class TuiApp {
     this.updateFocus();
   }
 
+  private drawerTabOrder(): DrawerTab[] {
+    return this.ctx.config.tui.monitorPanel
+      ? ["models", "prompt", "presets", "mcp", "skills", "system"]
+      : ["models", "prompt", "presets", "mcp", "skills"];
+  }
+
+  private cycleDrawerTab(dir: 1 | -1): void {
+    const order = this.drawerTabOrder();
+    const idx = order.indexOf(this.drawerTab);
+    const next = order[(idx + dir + order.length) % order.length]!;
+    this.openDrawer(next);
+  }
+
   private focusSidebar(): void {
     this.drawerOpen = false;
     if (this.ctx.config.tui.leftCollapsed) {
@@ -1128,15 +1180,42 @@ export class TuiApp {
     const c = this.colors;
     const active = this.drawerTab;
     const loadedCount = this.models.filter((m) => modelLoaded(m)).length;
-    const tabText = (label: string, selected: boolean) =>
-      plainStyled(` ${label} `, {
-        fg: selected ? c.selectedFg : c.muted,
-        bg: selected ? c.accentSoft : c.panel,
-        bold: selected,
+    const labels: Record<Exclude<DrawerTab, never>, string> = {
+      models: `models ${loadedCount}/${this.models.length}`,
+      prompt: "prompt",
+      presets: "presets",
+      mcp: "mcp",
+      skills: "skills",
+      system: "system",
+    };
+    const tabs: { id: DrawerTab; element: TextRenderable }[] = [
+      { id: "models", element: this.drawerModelsTab },
+      { id: "system", element: this.drawerSystemTab },
+      { id: "prompt", element: this.drawerPromptTab },
+      { id: "presets", element: this.drawerPresetsTab },
+      { id: "mcp", element: this.drawerMcpTab },
+      { id: "skills", element: this.drawerSkillsTab },
+    ];
+    // keep models and system always reachable, then add the rest while they fit
+    const room = Math.max(10, this.drawerWidth() - 6);
+    let used = 0;
+    for (const tab of tabs) {
+      if (tab.id === "system" && !this.ctx.config.tui.monitorPanel) {
+        tab.element.visible = false;
+        continue;
+      }
+      const width = stringWidth(labels[tab.id]) + 2;
+      const mustShow = tab.id === "models" || (tab.id === "system" && this.ctx.config.tui.monitorPanel);
+      const fits = mustShow || used + width <= room;
+      tab.element.visible = fits;
+      if (!fits) continue;
+      used += width;
+      tab.element.content = plainStyled(` ${labels[tab.id]} `, {
+        fg: active === tab.id ? c.selectedFg : c.muted,
+        bg: active === tab.id ? c.accentSoft : c.panel,
+        bold: active === tab.id,
       });
-    this.drawerModelsTab.content = tabText(`models ${loadedCount}/${this.models.length}`, active === "models");
-    this.drawerSystemTab.content = tabText("system", active === "system");
-    this.drawerSystemTab.visible = this.ctx.config.tui.monitorPanel;
+    }
   }
 
   private addDrawerAction(label: string, id: string, action: () => void): void {
@@ -1173,6 +1252,10 @@ export class TuiApp {
     if (!this.drawerOpen) return;
     const inner = Math.max(8, width - 4);
     if (this.drawerTab === "models") this.renderModelsDrawer(inner);
+    else if (this.drawerTab === "prompt") this.renderPromptDrawer(inner);
+    else if (this.drawerTab === "presets") this.renderPresetsDrawer(inner);
+    else if (this.drawerTab === "mcp") this.renderMcpDrawer(inner);
+    else if (this.drawerTab === "skills") this.renderSkillsDrawer(inner);
     else this.renderSystemDrawer(inner);
   }
 
@@ -1578,6 +1661,156 @@ export class TuiApp {
     this.addDrawerAction("manage", "models-manage", () => this.openModelManager(this.activeSession.model ?? undefined));
     this.addDrawerAction("refresh", "models-refresh", () => void this.refreshModels({ announce: true }));
     this.addDrawerAction("download", "models-download", () => this.promptDownloadModel());
+  }
+
+  private addDrawerRow(id: string, text: string, options: { fg: string; bold?: boolean }, onClick: () => void): TextRenderable {
+    const c = this.colors;
+    const row = new TextRenderable(this.renderer, {
+      id: `lmterm-drawer-row-${id}`,
+      content: plainStyled(text, options),
+      width: "100%",
+      height: 1,
+      wrapMode: "none",
+      onMouseDown: (event) => {
+        if (event.button !== MouseButton.LEFT) return;
+        event.stopPropagation();
+        onClick();
+      },
+      onMouseOver: () => {
+        row.content = plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
+      },
+      onMouseOut: () => {
+        row.content = plainStyled(text, options);
+      },
+    });
+    this.drawerScroll.add(row);
+    return row;
+  }
+
+  private renderPromptDrawer(inner: number): void {
+    const c = this.colors;
+    const session = this.activeSession;
+    const preset = session.presetId ? this.ctx.library.getPreset(session.presetId) : null;
+    const skills = this.ctx.library.listSkills().filter((skill) => session.skillIds.includes(skill.id));
+    this.addDrawerRow("prompt-head", truncate("system prompt", inner), { fg: c.accent, bold: true }, () => this.openParamsModal());
+    const promptText = session.systemPrompt.trim() || "(empty — the model's own chat template is used)";
+    for (const line of wrapRows(promptText, Math.max(8, inner - 2), 8)) {
+      this.drawerScroll.add(
+        new TextRenderable(this.renderer, {
+          id: `lmterm-prompt-line-${line.index}`,
+          content: plainStyled(` ${line.text}`, { fg: session.systemPrompt.trim() ? c.muted : c.dim }),
+          width: "100%",
+          height: 1,
+          wrapMode: "none",
+          onMouseDown: (event) => {
+            if (event.button === MouseButton.LEFT) this.openParamsModal();
+          },
+        }),
+      );
+    }
+    this.drawerScroll.add(
+      new TextRenderable(this.renderer, {
+        id: "lmterm-prompt-gap",
+        content: plainStyled("", {}),
+        width: "100%",
+        height: 1,
+      }),
+    );
+    const params: ChunkPart[] = [[" ", {}], ["preset  ", { fg: c.dim }], [preset?.name ?? "none", { fg: preset ? c.text : c.muted }]];
+    this.drawerScroll.add(
+      new TextRenderable(this.renderer, {
+        id: "lmterm-prompt-preset",
+        content: styled([...params, [`\n `, {}], ["skills  ", { fg: c.dim }], [skills.length ? skills.map((skill) => skill.name).join(", ") : "none", { fg: skills.length ? c.text : c.muted }]]),
+        width: "100%",
+        height: "auto",
+        wrapMode: "word",
+        onMouseDown: (event) => {
+          if (event.button === MouseButton.LEFT) this.openDrawer("skills");
+        },
+      }),
+    );
+    const generation = session.generation;
+    const bits = [
+      `temperature ${generation.temperature ?? "default"}`,
+      `top_p ${generation.topP ?? "default"}`,
+      `max_output ${generation.maxOutputTokens ?? "default"}`,
+      `reasoning ${generation.reasoning ?? "default"}`,
+    ];
+    this.drawerScroll.add(
+      new TextRenderable(this.renderer, {
+        id: "lmterm-prompt-params",
+        content: plainStyled(wrapText(` ${bits.join(" · ")}`, Math.max(8, inner - 1)), { fg: c.dim }),
+        width: "100%",
+        height: "auto",
+        wrapMode: "word",
+      }),
+    );
+    this.addDrawerAction("edit params", "prompt-edit", () => this.openParamsModal());
+    this.addDrawerAction("presets", "prompt-presets", () => this.openDrawer("presets"));
+    this.addDrawerAction("skills", "prompt-skills", () => this.openDrawer("skills"));
+  }
+
+  private renderPresetsDrawer(inner: number): void {
+    const c = this.colors;
+    const presets = this.ctx.library.listPresets();
+    const session = this.activeSession;
+    this.addDrawerRow("presets-head", truncate(" presets", inner), { fg: c.accent, bold: true }, () => this.openPresetsModal());
+    if (presets.length === 0) {
+      this.addDrawerRow("presets-empty", truncate(" no presets yet", inner), { fg: c.dim }, () => this.openPresetsModal());
+    }
+    for (const preset of presets) {
+      const current = preset.id === session.presetId;
+      this.addDrawerRow(
+        `preset-${preset.id}`,
+        truncate(`${current ? "•" : " "} ${preset.name}${preset.model ? `  · ${preset.model}` : ""}`, inner),
+        { fg: current ? c.text : c.muted, bold: current },
+        () => this.actionApplyPreset(preset.id),
+      );
+    }
+    this.addDrawerAction("manage", "presets-manage", () => this.openPresetsModal());
+  }
+
+  private renderMcpDrawer(inner: number): void {
+    const c = this.colors;
+    const session = this.activeSession;
+    this.addDrawerRow("mcp-head", truncate(" mcp servers", inner), { fg: c.accent, bold: true }, () => this.openMcpModal());
+    const plugins = readConfiguredMcpPlugins(this.ctx.paths).plugins;
+    if (session.integrations.length === 0) {
+      this.addDrawerRow("mcp-empty", truncate(" no servers for this chat", inner), { fg: c.dim }, () => this.openMcpModal());
+    }
+    for (const integration of session.integrations) {
+      const id = integration.type === "plugin" ? integration.id : integration.serverId;
+      const label = integration.type === "plugin" ? integration.id : this.ctx.library.getMcpServer(integration.serverId)?.label ?? integration.serverId;
+      const tools = integration.allowed_tools?.length ? `  ${integration.allowed_tools.length} tools` : "";
+      this.addDrawerRow(`mcp-${integration.type}-${id}`, truncate(` ● ${label}${tools}`, inner), { fg: c.muted }, () => this.openMcpModal());
+    }
+    if (plugins.length > 0 && session.integrations.length === 0) {
+      this.addDrawerRow("mcp-hint", truncate(` ${plugins.length} LM Studio plugins available`, inner), { fg: c.dim }, () => this.openMcpModal());
+    }
+    this.addDrawerAction("choose", "mcp-choose", () => this.openMcpModal());
+  }
+
+  private renderSkillsDrawer(inner: number): void {
+    const c = this.colors;
+    const session = this.activeSession;
+    const skills = this.ctx.library.listSkills();
+    this.addDrawerRow("skills-head", truncate(" skills", inner), { fg: c.accent, bold: true }, () => this.openSkillsModal());
+    if (skills.length === 0) {
+      this.addDrawerRow("skills-empty", truncate(" no skills yet", inner), { fg: c.dim }, () => this.openSkillsModal());
+    }
+    for (const skill of skills) {
+      const enabled = session.skillIds.includes(skill.id);
+      this.addDrawerRow(
+        `skill-${skill.id}`,
+        truncate(`${enabled ? "●" : "○"} ${skill.name}`, inner),
+        { fg: enabled ? c.text : c.muted, bold: enabled },
+        () => {
+          this.toggleSkill(skill.id);
+          this.renderDrawer();
+        },
+      );
+    }
+    this.addDrawerAction("manage", "skills-manage", () => this.openSkillsModal());
   }
 
   private renderSystemDrawer(inner: number): void {
@@ -2013,6 +2246,19 @@ export class TuiApp {
       return;
     }
 
+    if (this.drawerOpen && this.focus !== "input" && plain) {
+      const order = this.drawerTabOrder();
+      if (/^[1-9]$/.test(name) && order[Number(name) - 1]) {
+        key.preventDefault();
+        this.openDrawer(order[Number(name) - 1]!);
+        return;
+      }
+      if (name === "t") {
+        key.preventDefault();
+        this.cycleDrawerTab(1);
+        return;
+      }
+    }
     if (this.focus === "transcript") {
       const message = this.messages[this.transcriptIndex];
       if (name === "up" || (plain && name === "k")) {
@@ -2220,7 +2466,7 @@ export class TuiApp {
       "  Header buttons     + new, chats, models, settings, menu (mouse clickable)",
       "  Left sidebar       Click a chat to open it, a folder to collapse it, the header to re-sort",
       "                     Buttons: new, find, dir, move, pin, ren, del · keys: n / f m p r d s /",
-      "  Right panel        Tab to models or system; the folder list lives on the left now",
+      "  Right panel        Tabs: models · prompt · presets · mcp · skills · system (click or press 1-6)",
       "  Right-click a message  Copy, edit, branch, regenerate or delete it",
       "  ↑ / ↓ or j / k     Move in the open drawer list",
       "  PgUp / PgDn        Scroll the transcript · mouse wheel scrolls chats and system too",
@@ -3524,7 +3770,12 @@ export class TuiApp {
       { id: "message-actions", label: "Message actions", description: "Copy, edit, delete, branch or regenerate a message", group: "Chat", binding: "messageActions", run: () => this.actionMessageActions() },
       { id: "copy-selection", label: "Copy selection", description: "Copy text selected with the mouse", group: "Chat", binding: "copySelection", run: () => this.actionCopySelection() },
       { id: "sessions", label: "Toggle chat sidebar", description: "Show or hide the chat list", group: "Chat", binding: "toggleSidebar", run: () => this.toggleSidebar() },
-      { id: "toggle-right", label: "Toggle right panel", description: "Show or hide the models and system panel", group: "Chat", binding: "toggleRight", run: () => this.toggleRightPanel() },
+      { id: "toggle-right", label: "Toggle right panel", description: "Show or hide the right panel", group: "Chat", binding: "toggleRight", run: () => this.toggleRightPanel() },
+      { id: "panel-prompt", label: "Right panel: prompt", description: "System prompt, preset and parameters", group: "Chat", run: () => this.openDrawer("prompt") },
+      { id: "panel-presets", label: "Right panel: presets", description: "Apply a saved preset", group: "Chat", run: () => this.openDrawer("presets") },
+      { id: "panel-mcp", label: "Right panel: MCP", description: "Servers enabled for this chat", group: "Chat", run: () => this.openDrawer("mcp") },
+      { id: "panel-skills", label: "Right panel: skills", description: "Local instructions for this chat", group: "Chat", run: () => this.openDrawer("skills") },
+      { id: "panel-system", label: "Right panel: system", description: "CPU, RAM, GPU and LM Studio status", group: "Chat", run: () => this.openDrawer("system") },
       { id: "sidebar-narrow", label: "Narrow chat sidebar", description: "Make the chat list a bit narrower", group: "Chat", run: () => this.resizeSidebar(-4) },
       { id: "sidebar-wider", label: "Widen chat sidebar", description: "Make the chat list a bit wider", group: "Chat", run: () => this.resizeSidebar(4) },
       { id: "search", label: "Search sessions", description: "Search titles and message text", group: "Chat", binding: "search", run: () => this.openSearchModal() },

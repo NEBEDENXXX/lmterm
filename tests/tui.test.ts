@@ -293,6 +293,35 @@ test("TUI hides, shows and resizes the chat sidebar with keys and clicks", async
   }
 });
 
+test("TUI switches right panel tabs and toggles skills with clicks and keys", async () => {
+  const h = await openTui(120, 34, modelsRoute());
+  try {
+    const frame = await waitFrame(h.setup, (f) => f.includes("+ new") && f.includes("settings"));
+    const headerLine = frame.split("\n").findIndex((line) => line.includes("models") && line.includes("settings"));
+    await h.setup.mockMouse.click(frame.split("\n")[headerLine]!.indexOf("models") + 1, headerLine);
+    let drawer = await waitFrame(h.setup, (f) => f.includes("models 1/3") && f.includes("system"));
+
+    const promptLine = drawer.split("\n").findIndex((line) => line.includes("prompt") && line.includes("models 1/3"));
+    assert.ok(promptLine >= 0);
+    await h.setup.mockMouse.click(drawer.split("\n")[promptLine]!.indexOf("prompt") + 1, promptLine);
+    drawer = await waitFrame(h.setup, (f) => f.includes("system prompt"));
+
+    h.ctx.library.saveSkill({ name: "Terse", description: "short answers", body: "Answer in one short paragraph." });
+    h.setup.mockInput.pressKey("5");
+    drawer = await waitFrame(h.setup, (f) => f.includes("Terse") && f.includes("skills"));
+    const skillLine = drawer.split("\n").findIndex((line) => line.includes("Terse"));
+    assert.ok(skillLine >= 0);
+    await h.setup.flush();
+    await h.setup.mockMouse.click(drawer.split("\n")[skillLine]!.indexOf("Terse") + 1, skillLine, undefined, { delayMs: 30 });
+    await waitFor(() => h.ctx.library.listSessions(10)[0]!.skillIds.length === 1);
+
+    h.setup.mockInput.pressKey("t");
+    await waitFrame(h.setup, (f) => f.includes("system") && f.includes("CPU"));
+  } finally {
+    await h.close();
+  }
+});
+
 test("TUI opens settings with the mouse and saves a custom shortcut", async () => {
   const h = await openTui(110, 32, modelsRoute());
   try {
