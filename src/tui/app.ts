@@ -411,6 +411,8 @@ export class TuiApp {
   private slashMatches: SlashCommandDef[] = [];
   private slashIndex = 0;
   private slashOpen = false;
+  private slashScroll = 0;
+  private slashQuery = "";
 
   private disposed = false;
   private exited = false;
@@ -733,6 +735,13 @@ export class TuiApp {
       width: "100%",
       height: 0,
       wrapMode: "none",
+      onMouseScroll: (event) => {
+        if (!this.slashOpen) return;
+        const direction = event.scroll?.direction;
+        if (direction !== "up" && direction !== "down") return;
+        event.stopPropagation();
+        this.moveSlashSelection(direction === "up" ? -1 : 1);
+      },
     });
     this.slashBox.add(this.slashText);
     this.mainBox.add(this.slashBox);
@@ -2261,6 +2270,29 @@ export class TuiApp {
         this.completeSlashSelection();
         return;
       }
+      if (name === "pageup" || name === "page-up") {
+        key.preventDefault();
+        this.moveSlashSelection(-8);
+        return;
+      }
+      if (name === "pagedown" || name === "page-down") {
+        key.preventDefault();
+        this.moveSlashSelection(8);
+        return;
+      }
+      if (name === "home") {
+        key.preventDefault();
+        this.slashIndex = 0;
+        this.slashScroll = 0;
+        this.renderSlashPalette();
+        return;
+      }
+      if (name === "end") {
+        key.preventDefault();
+        this.slashIndex = Math.max(0, this.slashMatches.length - 1);
+        this.renderSlashPalette();
+        return;
+      }
       if (name === "escape") {
         key.preventDefault();
         this.dismissSlashPalette();
@@ -2976,7 +3008,12 @@ export class TuiApp {
     }
     const query = token.toLowerCase();
     const commands = this.slashCommands();
-    this.slashMatches = commands.filter((command) => [command.name, ...(command.aliases ?? [])].some((name) => name.startsWith(query))).slice(0, 8);
+    this.slashMatches = commands.filter((command) => [command.name, ...(command.aliases ?? [])].some((name) => name.startsWith(query)));
+    if (query !== this.slashQuery) {
+      this.slashIndex = 0;
+      this.slashScroll = 0;
+      this.slashQuery = query;
+    }
     this.slashIndex = clamp(this.slashIndex, 0, Math.max(0, this.slashMatches.length - 1));
     this.slashOpen = true;
     this.renderSlashPalette();
@@ -2984,23 +3021,40 @@ export class TuiApp {
 
   private renderSlashPalette(): void {
     if (!this.slashOpen || !this.slashBox || !this.slashText) return;
-    const visible = this.slashMatches.slice(0, 8);
-    const rows: ChunkPart[] = [];
-    if (visible.length === 0) {
-      rows.push([" No matching command — type /help for commands", { fg: this.colors.warning }]);
-    } else {
-      visible.forEach((command, index) => {
-        const selected = index === this.slashIndex;
-        const name = `/${command.name}${command.args ? ` ${command.args}` : ""}`;
-        rows.push([`${selected ? "› " : "  "}${truncate(name, Math.max(10, (this.renderer.width || 80) - 48))}  `, { fg: selected ? this.colors.accent : this.colors.text, bold: selected }]);
-        rows.push([truncate(command.description, Math.max(12, (this.renderer.width || 80) - 52)), { fg: this.colors.dim }]);
-        if (index !== visible.length - 1) rows.push(["\n", {}]);
-      });
+    const total = this.slashMatches.length;
+    const rows = Math.max(2, Math.min(18, (this.renderer.height || 24) - 11, total || 1));
+    if (this.slashIndex < this.slashScroll) this.slashScroll = this.slashIndex;
+    if (this.slashIndex >= this.slashScroll + rows) this.slashScroll = this.slashIndex - rows + 1;
+    this.slashScroll = clamp(this.slashScroll, 0, Math.max(0, total - rows));
+    const visible = this.slashMatches.slice(this.slashScroll, this.slashScroll + rows);
+    const width = Math.max(16, (this.renderer.width || 80) - this.leftWidth() - 6);
+    const compact = width < 46;
+    const lines: ChunkPart[] = [];
+    const pushLine = (chunks: ChunkPart[]) => {
+      if (lines.length > 0) lines.push(["\n", {}]);
+      lines.push(...chunks);
+    };
+    const range = total === 0 ? "no matches" : `${this.slashScroll + 1}-${this.slashScroll + visible.length} of ${total}`;
+    pushLine([[" /", { fg: this.colors.accent, bold: true }], [`${this.slashQuery}`, { fg: this.colors.text }], [`  ${range}`, { fg: this.colors.dim }]]);
+    if (total === 0) {
+      pushLine([["  no command matches — Esc closes, /help lists everything", { fg: this.colors.warning }]]);
     }
-    this.slashText.content = styled(rows);
-    const height = Math.max(1, visible.length * 2 - 1);
+    visible.forEach((command, index) => {
+      const selected = this.slashScroll + index === this.slashIndex;
+      const name = `/${command.name}${command.args ? ` ${command.args}` : ""}`;
+      const marker = selected ? "› " : "  ";
+      const chunks: ChunkPart[] = [
+        [marker, { fg: selected ? this.colors.accent : this.colors.dim, bold: selected }],
+        [truncate(name, Math.max(10, width - (compact ? 2 : 30))), { fg: selected ? this.colors.accent : this.colors.text, bold: selected }],
+      ];
+      if (!compact) chunks.push([`  ${truncate(command.description, Math.max(10, width - stringWidth(name) - 8))}`, { fg: this.colors.dim }]);
+      pushLine(chunks);
+    });
+    pushLine([["  ↑↓/PgUp/PgDn select · Tab complete · Enter run · Esc close", { fg: this.colors.dim }]]);
+    this.slashText.content = styled(lines);
+    const height = visible.length + 2 + (total === 0 ? 1 : 0);
     this.slashText.height = height;
-    this.slashBox.height = height + 2;
+    this.slashBox.height = height;
     this.slashBox.visible = true;
   }
 
@@ -3009,6 +3063,8 @@ export class TuiApp {
     this.slashOpen = false;
     this.slashMatches = [];
     this.slashIndex = 0;
+    this.slashScroll = 0;
+    this.slashQuery = "";
     this.slashBox.visible = false;
     this.slashBox.height = 0;
     this.slashText.content = "";
