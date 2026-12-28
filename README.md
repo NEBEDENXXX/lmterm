@@ -35,6 +35,8 @@ The `lmterm` executable is `dist/cli.js`. The `prepare` script builds the projec
 
 ## Quick start
 
+For the project checkout and a step-by-step guide, see [Простая инструкция](docs/quick-start-for-beginners.md). On Linux with the default LM Studio CLI location, start the API server with `~/.lmstudio/bin/lms server start`; launch LM Terminal from this repository with `cd ~/Projects/lmterm && npm start`.
+
 ```sh
 lmterm                                   # open the TUI (interactive terminal required)
 lmterm doctor                            # check config, API compatibility, auth, lms and permissions
@@ -102,6 +104,10 @@ Run `lmterm` in an interactive terminal. The TUI re-executes itself with `--expe
 | `Ctrl+C` | Cancel an in-flight generation; press twice within 2 seconds to quit. |
 
 In the sessions panel: `Enter` opens, `r` renames, `d` deletes (with confirmation), `n` starts a new session. In the models panel: `Enter` assigns the highlighted model to the session; `F2` opens the manager. Model manager keys: `Enter` load/unload, `d` download, `r` refresh. Loading a model asks for context length and only offers options supported by the model; GPU offload is performed through the official `lms` CLI.
+
+### Slash commands
+
+Type `/` in the chat input to open the command palette. Use `↑`/`↓` to select, `Tab` to complete, and `Enter` to run a command. Commands include `/help`, `/new`, `/model [name]`, `/models`, `/load <model>`, `/unload <model>`, `/download <model>`, `/preset [name]`, `/params`, `/system [prompt]`, `/reasoning <mode>`, `/param <name> [value]`, `/sessions`, `/search [query]`, `/rename [title]`, `/delete`, `/export [path]`, `/copy`, `/mcp`, `/status`, `/server status|start|stop`, `/refresh`, and `/quit`. Writing `//text` sends a message beginning with a literal `/` instead of invoking a command. `/server start` and `/server stop` call the official `lms` CLI.
 
 ## Configuration and data locations
 

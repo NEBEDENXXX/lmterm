@@ -191,6 +191,64 @@ test("TUI F1 opens help and Escape closes it; F2 lists models", async () => {
   }
 });
 
+test("TUI slash palette completes a command and slash commands manage the active session", async () => {
+  let chatCalls = 0;
+  const h = await openTui(110, 32, (req, res) => {
+    if (req.path === "/api/v1/chat") {
+      chatCalls++;
+      writeSse(res, nativeChatEvents({ responseId: `slash-${chatCalls}`, text: "Slash literal received" }));
+      return;
+    }
+    modelsRoute()(req, res);
+  });
+  try {
+    await waitFrame(h.setup, (f) => f.includes("Test Chat Model") && f.includes("online"));
+
+    await h.setup.mockInput.typeText("/mo");
+    const palette = await waitFrame(h.setup, (f) => f.includes("model") && f.includes("models"));
+    assert.match(palette, /Slash commands|\/model/);
+    h.setup.mockInput.pressTab();
+    await h.setup.flush();
+    await h.setup.mockInput.typeText("Test Chat Model");
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("Model set to Test Chat Model"));
+    assert.equal(h.ctx.library.listSessions(10)[0]!.model, "test/chat-model");
+
+    await h.setup.mockInput.typeText("//literal message");
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("Slash literal received"));
+    await waitFor(() => h.ctx.library.listMessages(h.ctx.library.listSessions(10)[0]!.id).length === 2 && !h.ctx.chat.isGenerating);
+    assert.equal(h.ctx.library.listMessages(h.ctx.library.listSessions(10)[0]!.id)[0]!.content, "/literal message");
+
+    await h.setup.mockInput.typeText("/new");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.library.listSessions(10).length === 2);
+    await h.setup.mockInput.typeText("/system Keep answers brief");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.library.listSessions(10)[0]!.systemPrompt === "Keep answers brief");
+
+    await h.setup.mockInput.typeText("/reasoning low");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.library.listSessions(10)[0]!.generation.reasoning === "low");
+
+    await h.setup.mockInput.typeText("/server status");
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("API online") && f.includes("lms server stoppe"));
+
+    await h.setup.mockInput.typeText("/help");
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("Help — LM Terminal"));
+    h.setup.mockInput.pressEscape();
+    await h.setup.flush();
+    await h.setup.mockInput.typeText("/serv");
+    const serverPalette = await waitFrame(h.setup, (f) => f.includes("/server"));
+    assert.match(serverPalette, /start/);
+    assert.match(serverPalette, /stop/);
+  } finally {
+    await h.close();
+  }
+});
+
 test("TUI Ctrl+C needs a second press to quit while idle", async () => {
   const h = await openTui(100, 30, modelsRoute());
   try {

@@ -41,7 +41,8 @@ import {
   type SessionIntegration,
   type SessionSearchResult,
 } from "../core/library.js";
-import { modelLoaded } from "../core/models.js";
+import { modelLoaded, resolveModel } from "../core/models.js";
+import { getLmsServerStatus, startLmsServer, stopLmsServer } from "../system/lms.js";
 import {
   applyPresetToSession,
   exportPresetsToFile,
@@ -106,6 +107,14 @@ interface LoadFlowDraft {
   flashAttention?: boolean;
   offloadKvCacheToGpu?: boolean;
   numExperts?: number;
+}
+
+interface SlashCommandDef {
+  name: string;
+  args?: string;
+  aliases?: string[];
+  description: string;
+  run: (args: string) => void | Promise<void>;
 }
 
 export interface TuiAppOptions {
@@ -253,6 +262,8 @@ export class TuiApp {
   private modelsScroll!: ScrollBoxRenderable;
   private mainBox!: BoxRenderable;
   private transcript!: ScrollBoxRenderable;
+  private slashBox!: BoxRenderable;
+  private slashText!: TextRenderable;
   private inputArea!: BoxRenderable;
   private noticeRow!: TextRenderable;
   private textarea!: TextareaRenderable;
@@ -293,6 +304,9 @@ export class TuiApp {
   private lastSidebarSignature = "";
   private sidebarVisible = true;
   private monitorVisible = false;
+  private slashMatches: SlashCommandDef[] = [];
+  private slashIndex = 0;
+  private slashOpen = false;
 
   private disposed = false;
   private exited = false;
@@ -543,6 +557,27 @@ export class TuiApp {
     });
     this.mainBox.add(this.transcript);
 
+    this.slashBox = new BoxRenderable(this.renderer, {
+      id: "lmterm-slash",
+      width: "100%",
+      height: 0,
+      flexShrink: 0,
+      flexDirection: "column",
+      border: true,
+      borderColor: c.accent,
+      backgroundColor: c.panel,
+      visible: false,
+    });
+    this.slashText = new TextRenderable(this.renderer, {
+      id: "lmterm-slash-text",
+      content: "",
+      width: "100%",
+      height: 0,
+      wrapMode: "none",
+    });
+    this.slashBox.add(this.slashText);
+    this.mainBox.add(this.slashBox);
+
     this.inputArea = new BoxRenderable(this.renderer, {
       id: "lmterm-input-area",
       width: "100%",
@@ -579,6 +614,7 @@ export class TuiApp {
       ],
     });
     this.textarea.onSubmit = () => this.submitInput();
+    this.textarea.onContentChange = () => this.refreshSlashPalette();
     this.paramsRow = new TextRenderable(this.renderer, {
       id: "lmterm-params",
       content: "",
@@ -680,6 +716,7 @@ export class TuiApp {
     this.applyResponsiveLayout();
     this.updateFocus();
     this.renderMonitor();
+    if (this.slashOpen) this.renderSlashPalette();
     this.updateFooter();
   }
 
@@ -944,6 +981,7 @@ export class TuiApp {
 
   private setFocus(focus: PanelFocus): void {
     if ((focus === "sessions" || focus === "models") && !this.sidebarVisible) focus = "input";
+    if (focus !== "input") this.closeSlashPalette();
     if (focus === "sessions") {
       const idx = this.sessions.findIndex((s) => s.id === this.activeSessionId);
       this.sessionIndex = idx >= 0 ? idx : clamp(this.sessionIndex, 0, Math.max(0, this.sessions.length - 1));
@@ -1512,6 +1550,28 @@ export class TuiApp {
       this.actionCopyLast();
       return;
     }
+    if (this.slashOpen && this.focus === "input" && !this.modal.isOpen) {
+      if (name === "up" || name === "down") {
+        key.preventDefault();
+        this.moveSlashSelection(name === "up" ? -1 : 1);
+        return;
+      }
+      if (name === "tab") {
+        key.preventDefault();
+        this.completeSlashSelection();
+        return;
+      }
+      if (name === "escape") {
+        key.preventDefault();
+        this.dismissSlashPalette();
+        return;
+      }
+      if (name === "return" || name === "kpenter" || name === "linefeed") {
+        key.preventDefault();
+        this.acceptSlashSelection();
+        return;
+      }
+    }
     if (name === "tab") {
       key.preventDefault();
       this.cycleFocus(key.shift ? -1 : 1);
@@ -1640,6 +1700,13 @@ export class TuiApp {
       "  F5                 Regenerate the last response",
       "  Esc                Cancel generation, leave edit mode, or return focus to the input",
       "  Ctrl+C             Cancel generation; press twice within 2s to quit",
+      "  /                  Slash commands: opens a palette; ↑/↓ select, Tab complete, Enter run",
+      "",
+      "SLASH COMMANDS",
+      "  /help /new /model [name] /models /preset [name] /params",
+      "  /system [prompt] /reasoning <mode> /status /sessions /search [query]",
+      "  /rename [title] /delete /export [path] /copy /mcp /refresh /quit",
+      "  /server status | /server start | /server stop",
       "",
       "PANELS AND NAVIGATION",
       "  Tab / Shift+Tab    Cycle focus: input → sessions → models",
@@ -1710,21 +1777,25 @@ export class TuiApp {
   }
 
   private openListModal(opts: ListModalOptions): void {
+    this.closeSlashPalette();
     this.textarea.blur();
     this.modal.openList(opts);
   }
 
   private openInputModal(opts: InputModalOptions): void {
+    this.closeSlashPalette();
     this.textarea.blur();
     this.modal.openInput(opts);
   }
 
   private openConfirmModal(opts: ConfirmModalOptions): void {
+    this.closeSlashPalette();
     this.textarea.blur();
     this.modal.openConfirm(opts);
   }
 
   private openTextModal(opts: { title: string; body: string; subtitle?: string; help?: string }): void {
+    this.closeSlashPalette();
     this.textarea.blur();
     this.modal.openText(opts);
   }
@@ -1806,13 +1877,14 @@ export class TuiApp {
     });
   }
 
-  private promptDeleteSession(): void {
+  private promptDeleteSession(sessionId?: string): void {
     if (this.generating) {
       this.notify("Cancel the current generation before deleting a session.", "warning");
       return;
     }
-    const session = this.sessions[this.sessionIndex];
+    const session = sessionId ? this.sessions.find((s) => s.id === sessionId) : this.sessions[this.sessionIndex];
     if (!session) return;
+    const deletingActive = session.id === this.activeSessionId;
     this.openConfirmModal({
       title: "Delete session",
       message: `Delete “${session.title || "New chat"}” and all of its messages? This cannot be undone.`,
@@ -1820,10 +1892,13 @@ export class TuiApp {
       danger: true,
       onConfirm: () => {
         this.ctx.library.deleteSession(session.id);
-        this.refreshSessionsFromLibrary();
-        this.textarea.setText("");
-        this.loadActiveSession();
-        this.focus = "sessions";
+        this.refreshSessionsFromLibrary(deletingActive ? undefined : this.activeSessionId);
+        if (deletingActive) {
+          this.textarea.setText("");
+          this.closeSlashPalette();
+          this.loadActiveSession();
+          this.focus = this.sidebarVisible ? "sessions" : "input";
+        }
         this.updateChrome();
         this.updateFocus();
         this.notify("Session deleted.", "success", 3000);
@@ -1865,15 +1940,389 @@ export class TuiApp {
     void this.runGeneration(lastUser.content, lastUser.id);
   }
 
+  private slashCommands(): SlashCommandDef[] {
+    return [
+      { name: "help", aliases: ["?"], description: "Show keyboard shortcuts and commands", run: () => this.openHelpModal() },
+      { name: "new", aliases: ["clear"], description: "Start a new chat session", run: () => this.actionNewSession() },
+      {
+        name: "model", args: "[name]", aliases: ["m"], description: "Choose or set the chat model",
+        run: (args) => {
+          if (!args) return this.openModelPicker();
+          const model = resolveModel(this.models.filter((item) => item.type === "llm"), this.unquoteSlashArg(args));
+          this.assignModel(model.key);
+        },
+      },
+      { name: "models", aliases: ["model-manager"], description: "Open the model manager", run: () => this.openModelManager() },
+      {
+        name: "load", args: "[model]", description: "Open model manager or start a confirmed model load",
+        run: (args) => {
+          if (!args) return this.openModelManager();
+          if (this.generating) {
+            this.notify("Cancel the current generation before loading a model.", "warning");
+            return;
+          }
+          const model = resolveModel(this.models.filter((item) => item.type === "llm"), this.unquoteSlashArg(args));
+          this.startLoadFlow(model);
+        },
+      },
+      {
+        name: "unload", args: "[model]", description: "Unload a model after confirmation",
+        run: (args) => {
+          if (!args) return this.openModelManager();
+          if (this.generating) {
+            this.notify("Cancel the current generation before unloading a model.", "warning");
+            return;
+          }
+          const model = resolveModel(this.models.filter((item) => item.type === "llm"), this.unquoteSlashArg(args));
+          if (!modelLoaded(model)) throw new Error(`${model.display_name || model.key} is not loaded.`);
+          const instances = model.loaded_instances.map((instance) => instance.id);
+          this.openConfirmModal({
+            title: "Unload model",
+            message: `Unload ${model.display_name || model.key} (${instances.length} loaded instance${instances.length === 1 ? "" : "s"})?`,
+            confirmLabel: "Unload",
+            danger: true,
+            onConfirm: async () => {
+              try {
+                for (const instanceId of instances) await this.ctx.client.unloadModel(instanceId);
+                await this.refreshModels({ announce: false });
+                this.notify(`Unloaded ${model.display_name || model.key}.`, "success");
+              } catch (err) {
+                this.notify(errorMessage(err), "error", 8000);
+              }
+            },
+          });
+        },
+      },
+      {
+        name: "download", args: "<model>", aliases: ["get"], description: "Download a model from LM Studio or Hugging Face",
+        run: async (args) => {
+          if (!args) return this.promptDownloadModel();
+          await this.startDownload(this.unquoteSlashArg(args));
+        },
+      },
+      {
+        name: "preset", args: "[name]", aliases: ["presets"], description: "List, choose or apply a preset",
+        run: (args) => {
+          if (!args) return this.openPresetsModal();
+          const needle = this.unquoteSlashArg(args).toLowerCase();
+          const presets = this.ctx.library.listPresets();
+          const matches = presets.filter((preset) => preset.id.toLowerCase() === needle || preset.name.toLowerCase() === needle);
+          if (matches.length === 1) return this.actionApplyPreset(matches[0]!.id);
+          if (matches.length > 1) throw new Error(`More than one preset matches “${args}”.`);
+          const partial = presets.filter((preset) => preset.name.toLowerCase().includes(needle));
+          if (partial.length === 1) return this.actionApplyPreset(partial[0]!.id);
+          if (partial.length > 1) throw new Error(`Preset name is ambiguous: ${partial.map((preset) => preset.name).join(", ")}`);
+          throw new Error(`Preset not found: ${args}`);
+        },
+      },
+      { name: "params", aliases: ["settings"], description: "Edit generation parameters for this session", run: () => this.openParamsModal() },
+      {
+        name: "system", args: "[prompt]", description: "Show editor or set the session system prompt",
+        run: (args) => {
+          if (!args) return this.promptEditParam(PARAM_FIELDS.findIndex((field) => field.key === "systemPrompt"));
+          const updated = setSessionSystemPrompt(this.ctx.library, this.activeSessionId, args === "--clear" ? "" : args);
+          const index = this.sessions.findIndex((session) => session.id === updated.id);
+          if (index >= 0) this.sessions[index] = updated;
+          this.updateChrome();
+          this.notify(updated.systemPrompt.trim() ? "System prompt updated." : "System prompt cleared.", "success");
+        },
+      },
+      {
+        name: "reasoning", args: "<off|on|low|medium|high|default>", description: "Set reasoning mode for this session",
+        run: (args) => {
+          const value = args.trim().toLowerCase();
+          if (!value) return this.promptEditParam(PARAM_FIELDS.findIndex((field) => field.key === "reasoning"));
+          if (value !== "default" && !REASONING_MODES.includes(value as ReasoningMode)) {
+            throw new Error(`Reasoning must be one of: default, ${REASONING_MODES.join(", ")}.`);
+          }
+          this.applyGenerationField("reasoning", value === "default" ? undefined : value as ReasoningMode, false);
+        },
+      },
+      {
+        name: "param", args: "<name> [value]", aliases: ["parameter"], description: "Edit a setting or set a generation parameter",
+        run: (args) => this.runSlashParam(args),
+      },
+      {
+        name: "status", description: "Show connection, endpoint, model and session status",
+        run: () => {
+          const session = this.activeSession;
+          const model = this.models.find((item) => item.key === session.model);
+          const status = `${this.online ? "Connected" : "Offline"} · ${this.ctx.settings.endpoint} · model ${model?.display_name || session.model || "auto"} (${model ? modelLoaded(model) ? "loaded" : "not loaded" : "not selected"}) · ${this.messages.length} messages`;
+          this.notify(status, this.online ? "success" : "warning", 9000);
+        },
+      },
+      { name: "sessions", args: "[query]", aliases: ["history"], description: "Browse or search saved sessions", run: (args) => args ? this.openSearchResults(args) : this.openSessionPicker() },
+      { name: "search", args: "[query]", description: "Search saved sessions", run: (args) => args ? this.openSearchResults(args) : this.openSearchModal() },
+      {
+        name: "rename", args: "[title]", description: "Rename the current session",
+        run: (args) => {
+          if (!args) return this.openInputModal({
+            title: "Rename current session", label: "Session title", initialValue: this.activeSession.title,
+            placeholder: "Title", help: "Enter save · Esc cancel",
+            validate: (value) => value.trim() ? null : "Title cannot be empty.",
+            onSubmit: (value) => this.renameActiveSession(value),
+          });
+          this.renameActiveSession(this.unquoteSlashArg(args));
+        },
+      },
+      { name: "delete", args: "[session]", aliases: ["rm"], description: "Delete a session after confirmation", run: (args) => this.promptDeleteSession(args ? this.resolveSessionId(args) : this.activeSessionId) },
+      { name: "export", args: "[path]", description: "Export the current session as Markdown", run: (args) => args ? this.exportSessionTo(this.unquoteSlashArg(args)) : this.openExportModal() },
+      { name: "copy", aliases: ["yank"], description: "Copy the last assistant answer to clipboard", run: () => this.actionCopyLast() },
+      { name: "mcp", args: "[list]", description: "Open MCP server controls for this session", run: () => this.openMcpModal() },
+      { name: "refresh", aliases: ["reload"], description: "Refresh models and connection status", run: () => void this.refreshModels({ announce: true }) },
+      {
+        name: "server", args: "<status|start|stop>", description: "Check or control the LM Studio API server",
+        run: (args) => this.runSlashServer(args),
+      },
+      { name: "quit", aliases: ["exit"], description: "Close LM Terminal", run: () => this.requestExit(0) },
+    ];
+  }
+
+  private unquoteSlashArg(value: string): string {
+    const trimmed = value.trim();
+    if (trimmed.length >= 2 && ((trimmed.startsWith("\"") && trimmed.endsWith("\"")) || (trimmed.startsWith("'") && trimmed.endsWith("'")))) {
+      return trimmed.slice(1, -1);
+    }
+    return trimmed;
+  }
+
+  private refreshSlashPalette(): void {
+    if (this.disposed || !this.textarea || this.modal?.isOpen || this.focus !== "input") return;
+    const value = this.textarea.plainText;
+    if (value.startsWith("//") || !value.startsWith("/") || value.includes("\n")) {
+      this.closeSlashPalette();
+      return;
+    }
+    const token = value.slice(1).split(/\s/, 1)[0] ?? "";
+    const rest = value.slice(1 + token.length);
+    if (rest.trim()) {
+      this.closeSlashPalette();
+      return;
+    }
+    const query = token.toLowerCase();
+    const commands = this.slashCommands();
+    this.slashMatches = commands.filter((command) => [command.name, ...(command.aliases ?? [])].some((name) => name.startsWith(query))).slice(0, 8);
+    this.slashIndex = clamp(this.slashIndex, 0, Math.max(0, this.slashMatches.length - 1));
+    this.slashOpen = true;
+    this.renderSlashPalette();
+  }
+
+  private renderSlashPalette(): void {
+    if (!this.slashOpen || !this.slashBox || !this.slashText) return;
+    const visible = this.slashMatches.slice(0, 8);
+    const rows: ChunkPart[] = [];
+    if (visible.length === 0) {
+      rows.push([" No matching command — type /help for commands", { fg: this.colors.warning }]);
+    } else {
+      visible.forEach((command, index) => {
+        const selected = index === this.slashIndex;
+        const name = `/${command.name}${command.args ? ` ${command.args}` : ""}`;
+        rows.push([`${selected ? "› " : "  "}${truncate(name, Math.max(10, (this.renderer.width || 80) - 48))}  `, { fg: selected ? this.colors.accent : this.colors.text, bold: selected }]);
+        rows.push([truncate(command.description, Math.max(12, (this.renderer.width || 80) - 52)), { fg: this.colors.dim }]);
+        if (index !== visible.length - 1) rows.push(["\n", {}]);
+      });
+    }
+    this.slashText.content = styled(rows);
+    const height = Math.max(1, visible.length * 2 - 1);
+    this.slashText.height = height;
+    this.slashBox.height = height + 2;
+    this.slashBox.visible = true;
+  }
+
+  private closeSlashPalette(): void {
+    if (!this.slashBox) return;
+    this.slashOpen = false;
+    this.slashMatches = [];
+    this.slashIndex = 0;
+    this.slashBox.visible = false;
+    this.slashBox.height = 0;
+    this.slashText.content = "";
+    this.slashText.height = 0;
+  }
+
+  private dismissSlashPalette(): void {
+    this.closeSlashPalette();
+    if (this.textarea.plainText.startsWith("/")) this.textarea.setText("");
+  }
+
+  private moveSlashSelection(delta: number): void {
+    if (this.slashMatches.length === 0) return;
+    this.slashIndex = (this.slashIndex + delta + this.slashMatches.length) % this.slashMatches.length;
+    this.renderSlashPalette();
+  }
+
+  private completeSlashSelection(): void {
+    const command = this.slashMatches[this.slashIndex];
+    if (!command) return;
+    const completed = `/${command.name} `;
+    this.textarea.setText(completed);
+    this.textarea.cursorOffset = completed.length;
+    this.closeSlashPalette();
+  }
+
+  private acceptSlashSelection(): void {
+    const value = this.textarea.plainText.trim();
+    const typed = value.match(/^\/([^\s]+)$/)?.[1]?.toLowerCase();
+    const command = typed ? this.slashCommands().find((item) => item.name === typed || item.aliases?.includes(typed)) : undefined;
+    if (command || this.slashMatches.length === 0) {
+      this.textarea.setText("");
+      this.closeSlashPalette();
+      void this.executeSlashInput(value);
+      return;
+    }
+    this.completeSlashSelection();
+  }
+
+  private async executeSlashInput(input: string): Promise<void> {
+    const match = input.trim().match(/^\/([^\s]+)(?:\s+([\s\S]*))?$/);
+    if (!match) {
+      this.notify("Type /help to see commands. For a slash as message text, send it with normal words around it.", "warning");
+      return;
+    }
+    const name = match[1]!.toLowerCase();
+    const args = match[2]?.trim() ?? "";
+    const command = this.slashCommands().find((item) => item.name === name || item.aliases?.includes(name));
+    if (!command) {
+      this.notify(`Unknown command /${name}. Type /help to see available commands.`, "error", 7000);
+      return;
+    }
+    try {
+      await command.run(args);
+    } catch (err) {
+      this.notify(errorMessage(err), "error", 8000);
+    }
+  }
+
+  private runSlashParam(input: string): void {
+    const [rawName, ...rest] = input.trim().split(/\s+/);
+    if (!rawName) return this.openParamsModal();
+    const aliases: Record<string, ParamFieldKey> = {
+      temp: "temperature", temperature: "temperature", top_p: "topP", topp: "topP",
+      top_k: "topK", topk: "topK", min_p: "minP", minp: "minP", repeat_penalty: "repeatPenalty",
+      repeat: "repeatPenalty", max_output_tokens: "maxOutputTokens", max: "maxOutputTokens",
+      context_length: "contextLength", context: "contextLength", reasoning: "reasoning", system: "systemPrompt",
+      "system-prompt": "systemPrompt",
+    };
+    const fieldKey = aliases[rawName.toLowerCase()];
+    const index = fieldKey ? PARAM_FIELDS.findIndex((field) => field.key === fieldKey) : -1;
+    if (index < 0) throw new Error(`Unknown parameter “${rawName}”. Use /params to browse all settings.`);
+    const value = rest.join(" ");
+    if (!value) return this.promptEditParam(index);
+    if (fieldKey === "systemPrompt") {
+      const prompt = this.unquoteSlashArg(value);
+      const updated = setSessionSystemPrompt(this.ctx.library, this.activeSessionId, prompt === "--clear" ? "" : prompt);
+      const sessionIndex = this.sessions.findIndex((session) => session.id === updated.id);
+      if (sessionIndex >= 0) this.sessions[sessionIndex] = updated;
+      this.updateChrome();
+      this.notify("System prompt updated.", "success");
+      return;
+    }
+    if (fieldKey === "reasoning") {
+      const normalized = value.toLowerCase();
+      if (normalized !== "default" && !REASONING_MODES.includes(normalized as ReasoningMode)) {
+        throw new Error(`Reasoning must be one of: default, ${REASONING_MODES.join(", ")}.`);
+      }
+      this.applyGenerationField("reasoning", normalized === "default" ? undefined : normalized as ReasoningMode, false);
+      return;
+    }
+    const field = PARAM_FIELDS[index]!;
+    if (value.toLowerCase() === "default") {
+      this.applyGenerationField(fieldKey as Exclude<ParamFieldKey, "systemPrompt">, undefined, false);
+      return;
+    }
+    const parsed = Number(value.replace(",", "."));
+    if (!Number.isFinite(parsed) || (field.integer && !Number.isInteger(parsed))) throw new Error(`${field.label} must be ${field.integer ? "an integer" : "a number"}.`);
+    if (field.min !== undefined && parsed < field.min) throw new Error(`${field.label} must be at least ${field.min}.`);
+    if (field.max !== undefined && parsed > field.max) throw new Error(`${field.label} must be at most ${field.max}.`);
+    if (fieldKey === "contextLength") {
+      const model = this.activeSession.model ? this.models.find((item) => item.key === this.activeSession.model) : undefined;
+      if (model?.max_context_length && parsed > model.max_context_length) {
+        throw new Error(`Exceeds ${model.display_name}'s maximum context length of ${model.max_context_length}.`);
+      }
+    }
+    this.applyGenerationField(fieldKey as Exclude<ParamFieldKey, "systemPrompt">, parsed, false);
+  }
+
+  private async runSlashServer(action: string): Promise<void> {
+    const operation = action.trim().toLowerCase();
+    if (!operation || !["status", "start", "stop"].includes(operation)) {
+      throw new Error("Use /server status, /server start, or /server stop.");
+    }
+    if (operation === "status") {
+      const [health, lms] = await Promise.all([this.ctx.client.health(), getLmsServerStatus(this.ctx.paths, this.ctx.config.lmsBinary)]);
+      this.notify(`API ${health.reachable && health.apiV1 ? "online" : "offline"} at ${this.ctx.settings.endpoint} · lms server ${lms.running ? `running${lms.port ? ` on ${lms.port}` : ""}` : "stopped or unknown"}${health.error ? ` · ${health.error}` : ""}`, health.reachable && health.apiV1 ? "success" : "warning", 9000);
+      return;
+    }
+    if (operation === "start") {
+      const result = await startLmsServer(this.ctx.paths, this.ctx.config.lmsBinary);
+      this.notify(result.stdout.trim() || "LM Studio server start requested.", "success", 7000);
+      await this.refreshModels({ announce: false });
+      return;
+    }
+    if (this.generating) throw new Error("Cancel the current generation before stopping the LM Studio server.");
+    const result = await stopLmsServer(this.ctx.paths, this.ctx.config.lmsBinary);
+    this.notify(result.stdout.trim() || "LM Studio server stopped.", "success", 7000);
+    await this.refreshModels({ announce: false });
+  }
+
+  private resolveSessionId(reference: string): string {
+    const needle = this.unquoteSlashArg(reference).toLowerCase();
+    const matches = this.sessions.filter((session) => session.id.toLowerCase() === needle || session.id.toLowerCase().startsWith(needle) || session.title.toLowerCase() === needle);
+    if (matches.length === 1) return matches[0]!.id;
+    if (matches.length > 1) throw new Error(`Session “${reference}” is ambiguous. Use a longer id prefix.`);
+    throw new Error(`Session not found: ${reference}`);
+  }
+
+  private renameActiveSession(value: string): void {
+    const title = value.trim().slice(0, 200);
+    if (!title) throw new Error("Session title cannot be empty.");
+    const updated = this.ctx.library.updateSession(this.activeSessionId, { title });
+    const index = this.sessions.findIndex((session) => session.id === updated.id);
+    if (index >= 0) this.sessions[index] = updated;
+    this.updateChrome();
+    this.renderSidebar();
+    this.notify(`Renamed session to “${updated.title}”.`, "success");
+  }
+
+  private openSessionPicker(): void {
+    const items: ModalItem[] = this.sessions.map((session) => ({
+      id: session.id,
+      label: session.title || "New chat",
+      hint: `${formatRelativeTime(session.updatedAt)} · ${session.model ?? "auto"} · ${this.ctx.library.listMessages(session.id).length} messages`,
+    }));
+    const selectedIndex = Math.max(0, items.findIndex((item) => item.id === this.activeSessionId));
+    this.openListModal({
+      title: "Chat sessions",
+      subtitle: `${items.length} saved session${items.length === 1 ? "" : "s"}`,
+      items,
+      selectedIndex,
+      maxVisible: 12,
+      emptyText: "No saved sessions.",
+      help: "Enter open · Esc close",
+      onSelect: (item) => this.switchSession(item.id),
+    });
+  }
+
   private submitInput(): void {
+    let text = this.textarea.plainText.trim();
+    if (!text) return;
+    if (text.startsWith("/") && this.pendingEditId === null) {
+      if (text.startsWith("//")) text = text.slice(1);
+      else {
+        this.textarea.setText("");
+        this.closeSlashPalette();
+        this.focus = "input";
+        void this.executeSlashInput(text);
+        return;
+      }
+    }
     if (this.generating) {
       this.notify("A generation is already running — press Esc to cancel it first.", "warning");
       return;
     }
-    const text = this.textarea.plainText.trim();
-    if (!text) return;
     const branchFrom = this.pendingEditId ?? undefined;
     this.textarea.setText("");
+    this.closeSlashPalette();
     this.pendingEditId = null;
     this.focus = "input";
     void this.runGeneration(text, branchFrom);
@@ -2089,15 +2538,17 @@ export class TuiApp {
       placeholder: defaultFile,
       help: "Enter export · Esc cancel",
       validate: (value) => (value.trim().length === 0 ? "File path cannot be empty." : null),
-      onSubmit: (value) => {
-        const file = path.resolve(expandHome(value));
-        const session = this.activeSession;
-        const messages = this.ctx.library.listMessages(session.id);
-        const markdown = sessionToMarkdown(session, messages, this.presetNameFor(session));
-        writeSessionMarkdown(file, markdown);
-        this.notify(`Exported session to ${file}`, "success", 5000);
-      },
+      onSubmit: (value) => this.exportSessionTo(value),
     });
+  }
+
+  private exportSessionTo(filePath: string): void {
+    const file = path.resolve(expandHome(filePath));
+    const session = this.activeSession;
+    const messages = this.ctx.library.listMessages(session.id);
+    const markdown = sessionToMarkdown(session, messages, this.presetNameFor(session));
+    writeSessionMarkdown(file, markdown);
+    this.notify(`Exported session to ${file}`, "success", 5000);
   }
 
   private presetItems(): ModalItem[] {
@@ -2431,7 +2882,11 @@ export class TuiApp {
     });
   }
 
-  private applyGenerationField(key: Exclude<ParamFieldKey, "systemPrompt">, value: number | ReasoningMode | undefined): void {
+  private applyGenerationField(
+    key: Exclude<ParamFieldKey, "systemPrompt">,
+    value: number | ReasoningMode | undefined,
+    reopenParams = true,
+  ): void {
     const session = this.activeSession;
     const next: GenerationParams = { ...session.generation };
     const record = next as Record<string, unknown>;
@@ -2447,7 +2902,7 @@ export class TuiApp {
     } catch (err) {
       this.notify(errorMessage(err), "error");
     }
-    this.openParamsModal();
+    if (reopenParams) this.openParamsModal();
   }
 
   private openModelManager(selectedKey?: string): void {
