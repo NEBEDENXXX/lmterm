@@ -73,7 +73,7 @@ import {
 import stringWidth from "string-width";
 
 type NoticeTone = "info" | "success" | "warning" | "error";
-type PanelFocus = "input" | "sessions" | "models" | "system";
+type PanelFocus = "input" | "transcript" | "sessions" | "models" | "system";
 type DrawerTab = "chats" | "models" | "system";
 
 interface NoticeState {
@@ -127,6 +127,15 @@ interface SlashCommandDef {
   run: (args: string) => void | Promise<void>;
 }
 
+interface AppAction {
+  id: string;
+  label: string;
+  description: string;
+  group: string;
+  binding?: keyof TuiKeybindings;
+  run: () => void | Promise<void>;
+}
+
 export interface TuiAppOptions {
   ownsRenderer?: boolean;
   recordDownloads?: boolean;
@@ -137,6 +146,11 @@ const MODEL_TYPE_LABEL: Record<string, string> = { llm: "LLM", embedding: "Embed
 function clockTime(ms: number): string {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function clipLine(text: string, width: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length <= width ? clean : `${clean.slice(0, Math.max(1, width - 1))}…`;
 }
 
 function phaseLabel(phase: DraftPhase): string {
@@ -251,6 +265,14 @@ const KEYBINDING_LABELS: Array<[keyof TuiKeybindings, string]> = [
   ["export", "Export chat"],
   ["copyLast", "Copy last answer"],
   ["settings", "Settings"],
+  ["toggleSidebar", "Toggle chat sidebar"],
+  ["toggleRight", "Toggle right panel"],
+  ["commandPalette", "Command palette"],
+  ["attach", "Attach a file"],
+  ["downloads", "Downloads"],
+  ["chooseModel", "Choose model (alt)"],
+  ["searchModels", "Search models"],
+  ["messageActions", "Message actions"],
 ];
 
 function keyMatchesBinding(key: KeyEvent, binding: string): boolean {
@@ -1277,6 +1299,7 @@ export class TuiApp {
       if (message.meta.error) headerParts.push(["  · error", { fg: c.error }]);
       headerParts.push([`  ${clockTime(message.createdAt)}`, { fg: c.dim }]);
     }
+    headerParts.push(["  ⋯", { fg: c.dim }]);
     box.add(
       new TextRenderable(this.renderer, {
         id: `lmterm-msg-${message.id}-header`,
@@ -1284,6 +1307,12 @@ export class TuiApp {
         width: "100%",
         height: 1,
         wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button === MouseButton.LEFT || event.button === MouseButton.RIGHT) {
+            event.stopPropagation();
+            this.openMessageActionMenu(message);
+          }
+        },
       }),
     );
 
@@ -1481,26 +1510,11 @@ export class TuiApp {
       this.handleCtrlC();
       return;
     }
-    const actions: Array<[keyof TuiKeybindings, () => void]> = [
-      ["newSession", () => void this.actionNewSession()],
-      ["modelPicker", () => this.openModelPicker()],
-      ["search", () => this.openSearchModal()],
-      ["refresh", () => void this.refreshModels({ announce: true })],
-      ["editLast", () => this.actionEditLast()],
-      ["help", () => this.openHelpModal()],
-      ["modelManager", () => this.openModelManager()],
-      ["presets", () => this.openPresetsModal()],
-      ["params", () => this.openParamsModal()],
-      ["regenerate", () => this.actionRegenerate()],
-      ["mcp", () => this.openMcpModal()],
-      ["export", () => this.openExportModal()],
-      ["copyLast", () => this.actionCopyLast()],
-      ["settings", () => this.openSettingsModal()],
-    ];
-    for (const [action, run] of actions) {
-      if (keyMatchesBinding(key, this.ctx.config.tui.keybindings[action])) {
+    for (const action of this.actions()) {
+      if (!action.binding) continue;
+      if (keyMatchesBinding(key, this.ctx.config.tui.keybindings[action.binding])) {
         key.preventDefault();
-        run();
+        this.runAction(action.id);
         return;
       }
     }
@@ -1676,20 +1690,13 @@ export class TuiApp {
       "NAVIGATION",
       "  Tab / Shift+Tab    Cycle focus: input → chats → models (opens the right drawer)",
       "  Header buttons     + new, chats, models, settings, menu (mouse clickable)",
+      "  Right-click a message  Copy, edit, branch, regenerate or delete it",
       "  ↑ / ↓ or j / k     Move in the open drawer list",
       "  PgUp / PgDn        Scroll the transcript · mouse wheel scrolls chats and system too",
-      `  ${this.shortcutLabel("newSession")}          New session`,
-      `  ${this.shortcutLabel("search")}          Search sessions (titles and message text)`,
-      `  ${this.shortcutLabel("refresh")}          Refresh models and connection status`,
-      `  ${this.shortcutLabel("help")}                 This help`,
-      `  ${this.shortcutLabel("modelManager")}                 Model manager: load, unload, download`,
-      `  ${this.shortcutLabel("presets")}                 Presets: apply, create, overwrite, delete, export, import`,
-      `  ${this.shortcutLabel("params")}                 Generation parameters and system prompt`,
-      `  ${this.shortcutLabel("regenerate")}                 Regenerate the last response`,
-      `  ${this.shortcutLabel("mcp")}                 MCP servers for this session`,
-      `  ${this.shortcutLabel("export")}                 Export this session as Markdown`,
-      `  ${this.shortcutLabel("copyLast")}                 Copy the last assistant message (OSC 52 clipboard)`,
-      `  ${this.shortcutLabel("settings")}                 Open settings`,
+      ...this.actions().map((action) => {
+        const binding = action.binding ? this.shortcutLabel(action.binding) : "";
+        return `  ${binding.padEnd(16)} ${action.description}`;
+      }),
       "",
       "CHATS DRAWER",
       "  Enter open · r rename · d delete · n new",
@@ -2851,6 +2858,230 @@ export class TuiApp {
     return this.ctx.config.tui.keybindings[action].toUpperCase();
   }
 
+  private actions(): AppAction[] {
+    return [
+      {
+        id: "command-palette",
+        label: "Command palette",
+        description: "Search and run any action",
+        group: "General",
+        binding: "commandPalette",
+        run: () => this.openCommandPalette(),
+      },
+      { id: "new-session", label: "New session", description: "Start a fresh chat", group: "Chat", binding: "newSession", run: () => this.actionNewSession() },
+      { id: "edit-last", label: "Edit last message", description: "Rewrite the last user message", group: "Chat", binding: "editLast", run: () => this.actionEditLast() },
+      { id: "regenerate", label: "Regenerate", description: "Ask again with the same prompt", group: "Chat", binding: "regenerate", run: () => this.actionRegenerate() },
+      { id: "copy-last", label: "Copy last answer", description: "Copy the last assistant message", group: "Chat", binding: "copyLast", run: () => this.actionCopyLast() },
+      { id: "message-actions", label: "Message actions", description: "Copy, edit, delete, branch or regenerate a message", group: "Chat", binding: "messageActions", run: () => this.actionMessageActions() },
+      { id: "sessions", label: "Chat sessions", description: "Browse and open saved chats", group: "Chat", binding: "toggleSidebar", run: () => this.openSessionPicker() },
+      { id: "search", label: "Search sessions", description: "Search titles and message text", group: "Chat", binding: "search", run: () => this.openSearchModal() },
+      { id: "export", label: "Export chat", description: "Save this chat as Markdown", group: "Chat", binding: "export", run: () => this.openExportModal() },
+      { id: "model-picker", label: "Choose model", description: "Pick the model for this session", group: "Models", binding: "modelPicker", run: () => this.openModelPicker() },
+      { id: "model-manager", label: "Model manager", description: "Load, unload and download models", group: "Models", binding: "modelManager", run: () => this.openModelManager() },
+      { id: "refresh", label: "Refresh models", description: "Reconnect to LM Studio and reload the list", group: "Models", binding: "refresh", run: () => void this.refreshModels({ announce: true }) },
+      { id: "presets", label: "Presets", description: "Apply or manage saved presets", group: "Settings", binding: "presets", run: () => this.openPresetsModal() },
+      { id: "params", label: "Chat parameters", description: "Generation settings and system prompt", group: "Settings", binding: "params", run: () => this.openParamsModal() },
+      { id: "mcp", label: "MCP servers", description: "Choose tools for this session", group: "Settings", binding: "mcp", run: () => this.openMcpModal() },
+      { id: "settings", label: "Settings", description: "Appearance, interface and shortcuts", group: "Settings", binding: "settings", run: () => this.openSettingsModal() },
+      { id: "help", label: "Help", description: "Show shortcuts and commands", group: "General", binding: "help", run: () => this.openHelpModal() },
+    ];
+  }
+
+  private runAction(id: string): void {
+    const action = this.actions().find((item) => item.id === id);
+    if (!action) return;
+    try {
+      const result = action.run();
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        (result as Promise<unknown>).catch((err) => this.notify(errorMessage(err), "error"));
+      }
+    } catch (err) {
+      this.notify(errorMessage(err), "error");
+    }
+  }
+
+  private openCommandPalette(): void {
+    if (this.modal?.isOpen) return;
+    const actions = this.actions().filter((action) => action.id !== "command-palette");
+    this.openListModal({
+      title: "Command palette",
+      subtitle: "Every action has a shortcut, a command and a click target",
+      items: actions.map((action) => ({
+        id: action.id,
+        label: action.label,
+        hint: [action.group, action.binding ? this.shortcutLabel(action.binding) : ""].filter(Boolean).join(" · "),
+      })),
+      maxVisible: 12,
+      help: "Enter run · Esc close",
+      onSelect: (item) => this.runAction(item.id),
+    });
+  }
+
+  private actionMessageActions(): void {
+    if (this.messages.length === 0) {
+      this.notify("There are no messages in this chat yet.", "warning");
+      return;
+    }
+    const items: ModalItem[] = this.messages.map((message, index) => ({
+      id: String(message.id),
+      label: `${index + 1}. ${message.role === "user" ? "You" : "Assistant"}`,
+      hint: clipLine(message.content || message.reasoning || "(empty)", 70),
+    }));
+    this.openListModal({
+      title: "Message actions",
+      subtitle: "Pick a message, then choose what to do with it",
+      items,
+      selectedIndex: Math.max(0, this.messages.length - 1),
+      maxVisible: 10,
+      help: "Enter choose · Esc close",
+      onSelect: (item) => {
+        const message = this.messages.find((candidate) => String(candidate.id) === item.id);
+        if (message) this.openMessageActionMenu(message);
+      },
+    });
+  }
+
+  private openMessageActionMenu(message: Message): void {
+    const isUser = message.role === "user";
+    const items: ModalItem[] = [
+      { id: "copy", label: "Copy text", hint: clipLine(message.content || message.reasoning || "", 60) },
+      ...(message.reasoning.trim() ? [{ id: "copy-reasoning", label: "Copy reasoning", hint: clipLine(message.reasoning, 60) }] : []),
+      { id: "edit", label: "Edit and resend", hint: isUser ? "rewrite this message" : "only user messages can be edited", disabled: !isUser },
+      { id: "branch", label: "Branch from here", hint: "copy this chat up to this message" },
+      { id: "regenerate", label: "Regenerate from here", hint: isUser ? "send this prompt again" : "reuse the prompt before this answer" },
+      { id: "delete", label: "Delete from here", hint: "remove this message and everything after it", disabled: this.generating },
+    ];
+    this.openListModal({
+      title: `Message ${message.role === "user" ? "from you" : "from the assistant"}`,
+      subtitle: clipLine(message.content || message.reasoning || "(empty)", 60),
+      items,
+      maxVisible: items.length,
+      help: "Enter run · Esc back",
+      onSelect: (item) => this.runMessageAction(message, item.id),
+      onClose: () => this.actionMessageActions(),
+    });
+  }
+
+  private runMessageAction(message: Message, actionId: string): void {
+    if (actionId === "copy") {
+      this.copyText(message.content, "Message copied");
+      return;
+    }
+    if (actionId === "copy-reasoning") {
+      this.copyText(message.reasoning, "Reasoning copied");
+      return;
+    }
+    if (actionId === "edit") {
+      this.beginEditMessage(message);
+      return;
+    }
+    if (actionId === "branch") {
+      this.branchFromMessage(message);
+      return;
+    }
+    if (actionId === "regenerate") {
+      this.regenerateFromMessage(message);
+      return;
+    }
+    if (actionId === "delete") {
+      this.confirmDeleteFromMessage(message);
+    }
+  }
+
+  private copyText(text: string, label: string): void {
+    if (!text.trim()) {
+      this.notify("That message has no text to copy.", "warning");
+      return;
+    }
+    try {
+      const ok = this.renderer.copyToClipboardOSC52(text, ClipboardTarget.Clipboard);
+      if (ok) this.notify(`${label} to the clipboard (OSC 52).`, "success", 3000);
+      else this.notify("Clipboard copy failed or is not supported by this terminal.", "warning", 5000);
+    } catch (err) {
+      this.notify(`Clipboard copy failed: ${errorMessage(err)}`, "error");
+    }
+  }
+
+  private beginEditMessage(message: Message): void {
+    if (this.generating) {
+      this.notify("Cancel the current generation before editing.", "warning");
+      return;
+    }
+    if (message.role !== "user") {
+      this.notify("Only your own messages can be edited.", "warning");
+      return;
+    }
+    this.pendingEditId = message.id;
+    this.focus = "input";
+    this.textarea.setText(message.content);
+    this.textarea.cursorOffset = message.content.length;
+    this.updateFocus();
+    this.updateStatus();
+    this.notify("Editing — change the text and press Enter to resend, or Esc to cancel.", "info", 5000);
+  }
+
+  private branchFromMessage(message: Message): void {
+    if (this.generating) {
+      this.notify("Cancel the current generation before branching.", "warning");
+      return;
+    }
+    try {
+      const branch = this.ctx.library.branchSession(this.activeSessionId, message.id);
+      this.refreshSessionsFromLibrary(branch.id);
+      this.textarea.setText("");
+      this.loadActiveSession();
+      this.focus = "input";
+      this.updateChrome();
+      this.updateFocus();
+      this.notify(`Branched to “${branch.title}”.`, "success", 4000);
+    } catch (err) {
+      this.notify(errorMessage(err), "error");
+    }
+  }
+
+  private regenerateFromMessage(message: Message): void {
+    if (this.generating) {
+      this.notify("Cancel the current generation before regenerating.", "warning");
+      return;
+    }
+    const prompt = message.role === "user"
+      ? message
+      : [...this.messages].reverse().find((candidate) => candidate.role === "user" && candidate.id < message.id);
+    if (!prompt) {
+      this.notify("No prompt to regenerate from.", "warning");
+      return;
+    }
+    this.pendingEditId = null;
+    this.textarea.setText("");
+    this.focus = "input";
+    this.updateFocus();
+    void this.runGeneration(prompt.content, prompt.id);
+  }
+
+  private confirmDeleteFromMessage(message: Message): void {
+    if (this.generating) return;
+    this.openConfirmModal({
+      title: "Delete from here",
+      message: `Delete this message and everything after it? The chat keeps the messages before it.`,
+      confirmLabel: "Delete",
+      danger: true,
+      onConfirm: () => {
+        try {
+          this.ctx.library.deleteMessagesFrom(this.activeSessionId, message.id);
+          const context = this.ctx.library.deriveContextState(this.activeSessionId);
+          this.ctx.library.setSessionContext(this.activeSessionId, context);
+          this.refreshSessionsFromLibrary(this.activeSessionId);
+          this.loadActiveSession();
+          this.updateChrome();
+          this.notify("Messages deleted.", "success", 3000);
+        } catch (err) {
+          this.notify(errorMessage(err), "error");
+        }
+      },
+    });
+  }
+
+
   private promptEditKeybinding(action: keyof TuiKeybindings): void {
     const label = KEYBINDING_LABELS.find(([id]) => id === action)?.[1] ?? action;
     this.openInputModal({
@@ -3030,36 +3261,7 @@ export class TuiApp {
   }
 
   private openCommandMenu(): void {
-    const commands = this.slashCommands();
-    this.openListModal({
-      title: "Commands",
-      subtitle: "Choose an action or type / in the chat box",
-      items: commands.map((command) => ({
-        id: command.name,
-        label: `/${command.name}${command.args ? ` ${command.args}` : ""}`,
-        hint: command.description,
-      })),
-      maxVisible: 12,
-      emptyText: "No commands available.",
-      help: "Click or Enter to run · Esc close",
-      onSelect: async (item) => {
-        const command = commands.find((candidate) => candidate.name === item.id);
-        if (!command) return;
-        if (command.args?.startsWith("<")) {
-          this.openInputModal({
-            title: `/${command.name}`,
-            label: command.args,
-            placeholder: command.args,
-            help: "Enter run · Esc cancel",
-            validate: (value) => value.trim() ? null : "Enter a value for this command.",
-            onSubmit: (value) => void this.executeSlashInput(`/${command.name} ${value.trim()}`),
-            onCancel: () => this.openCommandMenu(),
-          });
-          return;
-        }
-        await command.run("");
-      },
-    });
+    this.openCommandPalette();
   }
 
   private openParamsModal(): void {

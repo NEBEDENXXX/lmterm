@@ -62,6 +62,14 @@ export interface TuiKeybindings {
   export: string;
   copyLast: string;
   settings: string;
+  toggleSidebar: string;
+  toggleRight: string;
+  commandPalette: string;
+  attach: string;
+  downloads: string;
+  chooseModel: string;
+  searchModels: string;
+  messageActions: string;
 }
 
 export const DEFAULT_TUI_KEYBINDINGS: TuiKeybindings = {
@@ -69,7 +77,7 @@ export const DEFAULT_TUI_KEYBINDINGS: TuiKeybindings = {
   modelPicker: "ctrl+p",
   search: "ctrl+f",
   refresh: "ctrl+r",
-  editLast: "ctrl+e",
+  editLast: "ctrl+shift+e",
   help: "f1",
   modelManager: "f2",
   presets: "f3",
@@ -79,12 +87,28 @@ export const DEFAULT_TUI_KEYBINDINGS: TuiKeybindings = {
   export: "f7",
   copyLast: "f8",
   settings: "f9",
+  toggleSidebar: "ctrl+b",
+  toggleRight: "ctrl+e",
+  commandPalette: "ctrl+k",
+  attach: "ctrl+o",
+  downloads: "ctrl+d",
+  chooseModel: "ctrl+m",
+  searchModels: "ctrl+l",
+  messageActions: "ctrl+shift+a",
 };
+
+export type SessionSort = "updated" | "created" | "title";
 
 export interface TuiConfig {
   showReasoning: boolean;
   showToolCalls: boolean;
   sidebarWidth: number;
+  leftWidth: number;
+  leftCollapsed: boolean;
+  sortMode: SessionSort;
+  thinkingCollapsed: boolean;
+  animations: boolean;
+  showModelLine: boolean;
   monitorPanel: boolean;
   targetFps: number;
   mouse: boolean;
@@ -243,6 +267,14 @@ const keybindingsSchema = z
     export: keybindingValueSchema,
     copyLast: keybindingValueSchema,
     settings: keybindingValueSchema,
+    toggleSidebar: keybindingValueSchema,
+    toggleRight: keybindingValueSchema,
+    commandPalette: keybindingValueSchema,
+    attach: keybindingValueSchema,
+    downloads: keybindingValueSchema,
+    chooseModel: keybindingValueSchema,
+    searchModels: keybindingValueSchema,
+    messageActions: keybindingValueSchema,
   })
   .strict()
   .refine((bindings) => new Set(Object.values(bindings)).size === Object.keys(bindings).length, "Key bindings must be unique.");
@@ -251,6 +283,12 @@ const tuiSchema = z.object({
   showReasoning: z.boolean(),
   showToolCalls: z.boolean(),
   sidebarWidth: z.number().int().min(16).max(48),
+  leftWidth: z.number().int().min(20).max(48),
+  leftCollapsed: z.boolean(),
+  sortMode: z.enum(["updated", "created", "title"]),
+  thinkingCollapsed: z.boolean(),
+  animations: z.boolean(),
+  showModelLine: z.boolean(),
   monitorPanel: z.boolean(),
   targetFps: z.number().int().min(5).max(60),
   mouse: z.boolean(),
@@ -287,6 +325,12 @@ export const DEFAULT_CONFIG: AppConfig = {
     showReasoning: true,
     showToolCalls: true,
     sidebarWidth: 36,
+    leftWidth: 28,
+    leftCollapsed: false,
+    sortMode: "updated",
+    thinkingCollapsed: true,
+    animations: true,
+    showModelLine: true,
     monitorPanel: true,
     targetFps: 30,
     mouse: true,
@@ -320,13 +364,15 @@ function mergeDefaults(raw: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...DEFAULT_CONFIG, ...raw };
   out.defaults = { ...DEFAULT_GENERATION, ...(typeof raw.defaults === "object" && raw.defaults ? raw.defaults : {}) };
   const rawTui = typeof raw.tui === "object" && raw.tui ? raw.tui as Record<string, unknown> : {};
+  const rawBindings = typeof rawTui.keybindings === "object" && rawTui.keybindings ? rawTui.keybindings as Record<string, unknown> : {};
+  const keybindings: Record<string, unknown> = { ...DEFAULT_TUI_KEYBINDINGS, ...rawBindings };
+  if (rawBindings.editLast === "ctrl+e" && rawBindings.toggleRight === undefined) {
+    keybindings.editLast = "ctrl+shift+e";
+  }
   out.tui = {
     ...DEFAULT_CONFIG.tui,
     ...rawTui,
-    keybindings: {
-      ...DEFAULT_TUI_KEYBINDINGS,
-      ...(typeof rawTui.keybindings === "object" && rawTui.keybindings ? rawTui.keybindings : {}),
-    },
+    keybindings,
   };
   out.customThemes = { ...(typeof raw.customThemes === "object" && raw.customThemes ? raw.customThemes : {}) };
   return out;

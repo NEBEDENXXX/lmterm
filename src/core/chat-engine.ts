@@ -3,9 +3,10 @@ import type { LmStudioClient, FallbackMessage } from "../api/client.js";
 import type { StreamSignal } from "../api/stream-state.js";
 import type { ChatRequest, ChatResult, ChatStats, Integration, ModelInfo, OutputItem, ReasoningMode } from "../api/types.js";
 import type { GenerationParams } from "../config/config.js";
-import type { Library, Message, Session } from "./library.js";
+import type { Library, AttachmentRef, Message, Session } from "./library.js";
 import { resolveSessionIntegrations } from "./mcp.js";
 import { resolveModel } from "./models.js";
+import { combineSystemPrompt, skillSystemPrompt } from "./skills.js";
 
 export type DraftPhase = "preparing" | "loading-model" | "processing-prompt" | "generating" | "fallback" | "done" | "cancelled" | "error";
 
@@ -24,6 +25,8 @@ export interface ChatDraft {
   error?: string;
   startedAt: number;
   fallback?: boolean;
+  reasoningStartedAt?: number;
+  reasoningMs?: number;
 }
 
 export interface ChatCallbacks {
@@ -40,6 +43,9 @@ export interface SendOptions {
   branchFromMessageId?: number;
   callbacks?: ChatCallbacks;
   signal?: AbortSignal;
+  attachmentText?: string;
+  attachmentRefs?: AttachmentRef[];
+  imageDataUrls?: string[];
 }
 
 export interface SendOutcome {
@@ -108,12 +114,28 @@ export function setSessionGeneration(library: Library, sessionId: string, genera
   return library.updateSession(sessionId, { generation });
 }
 
-export function buildFallbackMessages(session: Session, messages: Message[]): FallbackMessage[] {
+export function buildFallbackMessages(
+  session: Session,
+  messages: Message[],
+  options: { systemPrompt?: string; imageDataUrls?: string[] } = {},
+): FallbackMessage[] {
   const out: FallbackMessage[] = [];
-  if (session.systemPrompt.trim()) out.push({ role: "system", content: session.systemPrompt });
+  const system = options.systemPrompt ?? session.systemPrompt;
+  if (system.trim()) out.push({ role: "system", content: system });
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
   for (const m of messages) {
     if (m.role === "user") {
-      out.push({ role: "user", content: m.content });
+      if (m === lastUser && options.imageDataUrls && options.imageDataUrls.length > 0) {
+        out.push({
+          role: "user",
+          content: [
+            { type: "text", text: m.content },
+            ...options.imageDataUrls.map((url) => ({ type: "image_url" as const, image_url: { url } })),
+          ],
+        });
+      } else {
+        out.push({ role: "user", content: m.content });
+      }
     } else {
       const content = m.content || combinedOutputText(m.output ?? []);
       if (content.trim()) out.push({ role: "assistant", content });
@@ -165,6 +187,7 @@ export class ChatEngine {
       }
       case "reasoning-delta": {
         draft.phase = "generating";
+        if (draft.reasoningStartedAt === undefined) draft.reasoningStartedAt = Date.now();
         const existing = draft.output[signal.index];
         if (!existing || existing.type !== "reasoning") {
           draft.output[signal.index] = { type: "reasoning", content: signal.content };
@@ -177,6 +200,9 @@ export class ChatEngine {
       }
       case "message-delta": {
         draft.phase = "generating";
+        if (draft.reasoningStartedAt !== undefined && draft.reasoningMs === undefined) {
+          draft.reasoningMs = Math.max(0, Date.now() - draft.reasoningStartedAt);
+        }
         const existing = draft.output[signal.index];
         if (!existing || existing.type !== "message") {
           draft.output[signal.index] = { type: "message", content: signal.content };
@@ -204,6 +230,9 @@ export class ChatEngine {
       }
       case "done": {
         draft.phase = "done";
+        if (draft.reasoningStartedAt !== undefined && draft.reasoningMs === undefined) {
+          draft.reasoningMs = Math.max(0, Date.now() - draft.reasoningStartedAt);
+        }
         draft.modelInstanceId = signal.result.model_instance_id || draft.modelInstanceId;
         draft.output = cloneOutput(signal.result.output);
         draft.content = combinedOutputText(draft.output);
@@ -217,10 +246,21 @@ export class ChatEngine {
     }
   }
 
-  private buildNativeRequest(session: Session, model: ModelInfo, input: string, integrations: Integration[], notices: string[]): ChatRequest {
+  private buildNativeRequest(
+    session: Session,
+    model: ModelInfo,
+    input: string,
+    integrations: Integration[],
+    notices: string[],
+    systemPrompt = session.systemPrompt,
+    imageDataUrls: string[] = [],
+  ): ChatRequest {
     const g = session.generation;
-    const req: ChatRequest = { model: model.key, input, stream: true, store: true };
-    if (session.systemPrompt.trim()) req.system_prompt = session.systemPrompt;
+    const inputValue: ChatRequest["input"] = imageDataUrls.length > 0
+      ? [{ type: "text" as const, content: input }, ...imageDataUrls.map((data_url) => ({ type: "image" as const, data_url }))]
+      : input;
+    const req: ChatRequest = { model: model.key, input: inputValue, stream: true, store: true };
+    if (systemPrompt.trim()) req.system_prompt = systemPrompt;
     if (integrations.length > 0) req.integrations = integrations;
     if (session.responseId && !session.contextDirty) req.previous_response_id = session.responseId;
     if (g.temperature !== undefined) req.temperature = g.temperature;
@@ -263,6 +303,7 @@ export class ChatEngine {
     callbacks: ChatCallbacks | undefined,
     signal: AbortSignal,
     reason: string | null,
+    extra: { systemPrompt?: string; imageDataUrls?: string[] } = {},
   ): Promise<ChatResult> {
     if (reason) {
       callbacks?.onNotice?.(reason);
@@ -274,9 +315,11 @@ export class ChatEngine {
     draft.content = "";
     draft.reasoning = "";
     draft.error = undefined;
+    draft.reasoningStartedAt = undefined;
+    draft.reasoningMs = undefined;
     callbacks?.onDraft?.({ ...draft, output: cloneOutput(draft.output) });
     const messages = this.library.listMessages(session.id);
-    const fallbackMessages = buildFallbackMessages(session, messages);
+    const fallbackMessages = buildFallbackMessages(session, messages, extra);
     const result = await this.client.streamChatCompletions(
       {
         model: model.key,
@@ -359,6 +402,10 @@ export class ChatEngine {
       session = this.library.updateSession(session.id, { title: titleFromPrompt(text) });
     }
 
+    const userText = options.attachmentText?.trim() ? `${text}\n\n${options.attachmentText.trim()}` : text;
+    const imageDataUrls = options.imageDataUrls ?? [];
+    const effectiveSystemPrompt = combineSystemPrompt(session.systemPrompt, skillSystemPrompt(this.library, session));
+
     const controller = new AbortController();
     const abortFromCaller = () => controller.abort(options.signal?.reason ?? new CancelledError("Generation cancelled"));
     if (options.signal) {
@@ -380,7 +427,11 @@ export class ChatEngine {
     let user: Message | null = null;
     let fallbackUsed = false;
     try {
-      user = this.library.addMessage(session.id, { role: "user", content: text });
+      user = this.library.addMessage(session.id, {
+        role: "user",
+        content: userText,
+        ...(options.attachmentRefs && options.attachmentRefs.length > 0 ? { meta: { attachments: options.attachmentRefs } } : {}),
+      });
       callbacks?.onUserMessage?.(user);
       callbacks?.onDraft?.({ ...draft, output: [] });
       session = this.library.requireSession(session.id);
@@ -396,10 +447,11 @@ export class ChatEngine {
           callbacks,
           controller.signal,
           "Continuing from saved history via the OpenAI-compatible transcript endpoint (stateful chain unavailable).",
+          { systemPrompt: effectiveSystemPrompt, imageDataUrls },
         );
       } else {
         notices.length = 0; // MCP warnings were already surfaced above.
-        const request = this.buildNativeRequest(session, model, text, integrations, notices);
+        const request = this.buildNativeRequest(session, model, userText, integrations, notices, effectiveSystemPrompt, imageDataUrls);
         for (const n of notices) {
           if (n.startsWith("Context length") || n.startsWith("Reasoning mode")) {
             callbacks?.onNotice?.(n);
@@ -425,6 +477,7 @@ export class ChatEngine {
               callbacks,
               controller.signal,
               "The saved stateful response_id was not accepted by LM Studio; retrying with the full conversation transcript.",
+              { systemPrompt: effectiveSystemPrompt, imageDataUrls },
             );
           } else {
             throw err;
@@ -440,6 +493,7 @@ export class ChatEngine {
         ...(result.stats ? { stats: result.stats } : {}),
         ...(fallbackUsed ? { fallback: true } : {}),
         ...(!fallbackUsed && result.response_id ? { responseId: result.response_id } : {}),
+        ...(draft.reasoningMs !== undefined ? { reasoningMs: draft.reasoningMs } : {}),
       };
       const assistant = this.library.addMessage(session.id, {
         role: "assistant",

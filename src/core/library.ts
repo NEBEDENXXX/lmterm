@@ -30,8 +30,38 @@ export interface Session {
   responseId: string | null;
   contextDirty: boolean;
   integrations: SessionIntegration[];
+  skillIds: string[];
+  folderId: string | null;
+  parentId: string | null;
+  pinned: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface Folder {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  body: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AttachmentRef {
+  id: string;
+  name: string;
+  kind: "text" | "image";
+  mime: string;
+  size: number;
+  path: string;
 }
 
 export interface MessageMeta {
@@ -43,6 +73,8 @@ export interface MessageMeta {
   error?: string;
   cancelled?: boolean;
   searchable?: boolean;
+  reasoningMs?: number;
+  attachments?: AttachmentRef[];
 }
 
 export interface Message {
@@ -104,7 +136,7 @@ export interface ChatMessageInput {
   createdAt?: number;
 }
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 function jsonParse<T>(text: string | null | undefined, fallback: T): T {
   if (!text) return fallback;
@@ -139,6 +171,31 @@ function rowToSession(row: Record<string, unknown>): Session {
     responseId: row.response_id ? String(row.response_id) : null,
     contextDirty: Boolean(row.context_dirty),
     integrations: jsonParse<SessionIntegration[]>(row.integrations_json as string, []),
+    skillIds: jsonParse<string[]>(row.skills_json as string, []),
+    folderId: row.folder_id ? String(row.folder_id) : null,
+    parentId: row.parent_id ? String(row.parent_id) : null,
+    pinned: Boolean(row.pinned),
+    createdAt: toInt(row.created_at),
+    updatedAt: toInt(row.updated_at),
+  };
+}
+
+function rowToFolder(row: Record<string, unknown>): Folder {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    collapsed: Boolean(row.collapsed),
+    createdAt: toInt(row.created_at),
+    updatedAt: toInt(row.updated_at),
+  };
+}
+
+function rowToSkill(row: Record<string, unknown>): Skill {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    description: String(row.description ?? ""),
+    body: String(row.body ?? ""),
     createdAt: toInt(row.created_at),
     updatedAt: toInt(row.updated_at),
   };
@@ -179,6 +236,17 @@ function rowToServer(row: Record<string, unknown>): EphemeralMcpServer {
     createdAt: toInt(row.created_at),
     updatedAt: toInt(row.updated_at),
   };
+}
+
+export interface SessionCreateInput {
+  title?: string;
+  model?: string | null;
+  systemPrompt?: string;
+  generation?: GenerationParams;
+  presetId?: string | null;
+  folderId?: string | null;
+  parentId?: string | null;
+  skillIds?: string[];
 }
 
 export class Library {
@@ -271,6 +339,36 @@ export class Library {
         PRAGMA user_version = 1;
       `);
     }
+    if (version < 2) {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS folders (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          collapsed INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS skills (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          description TEXT NOT NULL DEFAULT '',
+          body TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      const columns = new Set(
+        (this.db.prepare("PRAGMA table_info(sessions)").all() as Array<Record<string, unknown>>).map((row) => String(row.name)),
+      );
+      const addColumn = (name: string, definition: string) => {
+        if (!columns.has(name)) this.db.exec(`ALTER TABLE sessions ADD COLUMN ${name} ${definition}`);
+      };
+      addColumn("folder_id", "TEXT");
+      addColumn("parent_id", "TEXT");
+      addColumn("pinned", "INTEGER NOT NULL DEFAULT 0");
+      addColumn("skills_json", "TEXT NOT NULL DEFAULT '[]'");
+      this.db.exec("PRAGMA user_version = 2;");
+    }
   }
 
   private tx<T>(fn: () => T): T {
@@ -301,7 +399,7 @@ export class Library {
     }
   }
 
-  createSession(input: { title?: string; model?: string | null; systemPrompt?: string; generation?: GenerationParams; presetId?: string | null } = {}): Session {
+  createSession(input: SessionCreateInput = {}): Session {
     const now = Date.now();
     const id = crypto.randomUUID();
     const session: Session = {
@@ -314,15 +412,31 @@ export class Library {
       responseId: null,
       contextDirty: false,
       integrations: [],
+      skillIds: input.skillIds ?? [],
+      folderId: input.folderId ?? null,
+      parentId: input.parentId ?? null,
+      pinned: false,
       createdAt: now,
       updatedAt: now,
     };
     this.db
       .prepare(
-        `INSERT INTO sessions(id, title, model, system_prompt, preset_id, generation_json, response_id, context_dirty, integrations_json, created_at, updated_at)
-         VALUES(?, ?, ?, ?, ?, ?, NULL, 0, '[]', ?, ?)`,
+        `INSERT INTO sessions(id, title, model, system_prompt, preset_id, generation_json, response_id, context_dirty, integrations_json, skills_json, folder_id, parent_id, pinned, created_at, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, NULL, 0, '[]', ?, ?, ?, 0, ?, ?)`,
       )
-      .run(session.id, session.title, session.model, session.systemPrompt, session.presetId, JSON.stringify(session.generation), now, now);
+      .run(
+        session.id,
+        session.title,
+        session.model,
+        session.systemPrompt,
+        session.presetId,
+        JSON.stringify(session.generation),
+        JSON.stringify(session.skillIds),
+        session.folderId,
+        session.parentId,
+        now,
+        now,
+      );
     return session;
   }
 
@@ -352,7 +466,7 @@ export class Library {
     };
     this.db
       .prepare(
-        `UPDATE sessions SET title = ?, model = ?, system_prompt = ?, preset_id = ?, generation_json = ?, response_id = ?, context_dirty = ?, integrations_json = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE sessions SET title = ?, model = ?, system_prompt = ?, preset_id = ?, generation_json = ?, response_id = ?, context_dirty = ?, integrations_json = ?, skills_json = ?, folder_id = ?, parent_id = ?, pinned = ?, updated_at = ? WHERE id = ?`,
       )
       .run(
         next.title,
@@ -363,6 +477,10 @@ export class Library {
         next.responseId,
         next.contextDirty ? 1 : 0,
         JSON.stringify(next.integrations),
+        JSON.stringify(next.skillIds),
+        next.folderId,
+        next.parentId,
+        next.pinned ? 1 : 0,
         next.updatedAt,
         id,
       );
@@ -371,6 +489,158 @@ export class Library {
 
   touchSession(id: string): void {
     this.db.prepare("UPDATE sessions SET updated_at = ? WHERE id = ?").run(Date.now(), id);
+  }
+
+  setSessionSkills(sessionId: string, skillIds: string[]): Session {
+    const session = this.requireSession(sessionId);
+    const next = Array.from(new Set(skillIds));
+    const hasMessages = this.listMessages(sessionId).length > 0;
+    return this.updateSession(sessionId, {
+      skillIds: next,
+      ...(hasMessages && next.length !== session.skillIds.length ? { contextDirty: true, responseId: null } : {}),
+    });
+  }
+
+  moveSession(sessionId: string, folderId: string | null): Session {
+    if (folderId !== null && !this.getFolder(folderId)) throw new NotFoundError(`Folder not found: ${folderId}`);
+    return this.updateSession(sessionId, { folderId });
+  }
+
+  setSessionPinned(sessionId: string, pinned: boolean): Session {
+    return this.updateSession(sessionId, { pinned });
+  }
+
+  branchSession(sessionId: string, beforeMessageId?: number, title?: string): Session {
+    const source = this.requireSession(sessionId);
+    const messages = this.listMessages(sessionId).filter((message) => beforeMessageId === undefined || message.id < beforeMessageId);
+    const branchTitle = (title ?? `branch of ${source.title || "New chat"}`).trim().slice(0, 200) || "branch";
+    return this.tx(() => {
+      const created = this.createSession({
+        title: branchTitle,
+        model: source.model,
+        systemPrompt: source.systemPrompt,
+        generation: source.generation,
+        presetId: source.presetId,
+        folderId: source.folderId,
+        parentId: source.id,
+        skillIds: source.skillIds,
+      });
+      for (const message of messages) {
+        this.addMessage(created.id, {
+          role: message.role,
+          content: message.content,
+          reasoning: message.reasoning,
+          output: message.output,
+          meta: message.meta,
+          createdAt: message.createdAt,
+        });
+      }
+      const context = this.deriveContextState(created.id);
+      return this.setSessionContext(created.id, context);
+    });
+  }
+
+  listFolders(): Folder[] {
+    const rows = this.db.prepare("SELECT * FROM folders ORDER BY name COLLATE NOCASE ASC").all() as Array<Record<string, unknown>>;
+    return rows.map(rowToFolder);
+  }
+
+  getFolder(identifier: string): Folder | null {
+    const row = this.db.prepare("SELECT * FROM folders WHERE id = ? OR name = ? COLLATE NOCASE").get(identifier, identifier) as Record<string, unknown> | undefined;
+    return row ? rowToFolder(row) : null;
+  }
+
+  createFolder(name: string): Folder {
+    const clean = name.trim();
+    if (!clean) throw new UsageError("Folder name cannot be empty.");
+    const now = Date.now();
+    const folder: Folder = { id: crypto.randomUUID(), name: clean.slice(0, 120), collapsed: false, createdAt: now, updatedAt: now };
+    try {
+      this.db
+        .prepare("INSERT INTO folders(id, name, collapsed, created_at, updated_at) VALUES(?, ?, 0, ?, ?)")
+        .run(folder.id, folder.name, now, now);
+    } catch (err) {
+      if (String((err as Error).message).includes("UNIQUE")) throw new UsageError(`A folder named "${clean}" already exists.`);
+      throw err;
+    }
+    return folder;
+  }
+
+  renameFolder(identifier: string, name: string): Folder {
+    const folder = this.getFolder(identifier);
+    if (!folder) throw new NotFoundError(`Folder not found: ${identifier}`);
+    const clean = name.trim();
+    if (!clean) throw new UsageError("Folder name cannot be empty.");
+    try {
+      this.db.prepare("UPDATE folders SET name = ?, updated_at = ? WHERE id = ?").run(clean.slice(0, 120), Date.now(), folder.id);
+    } catch (err) {
+      if (String((err as Error).message).includes("UNIQUE")) throw new UsageError(`A folder named "${clean}" already exists.`);
+      throw err;
+    }
+    return this.getFolder(folder.id)!;
+  }
+
+  setFolderCollapsed(identifier: string, collapsed: boolean): Folder {
+    const folder = this.getFolder(identifier);
+    if (!folder) throw new NotFoundError(`Folder not found: ${identifier}`);
+    this.db.prepare("UPDATE folders SET collapsed = ?, updated_at = ? WHERE id = ?").run(collapsed ? 1 : 0, Date.now(), folder.id);
+    return this.getFolder(folder.id)!;
+  }
+
+  deleteFolder(identifier: string): boolean {
+    const folder = this.getFolder(identifier);
+    if (!folder) return false;
+    this.db.prepare("UPDATE sessions SET folder_id = NULL WHERE folder_id = ?").run(folder.id);
+    return Number(this.db.prepare("DELETE FROM folders WHERE id = ?").run(folder.id).changes) > 0;
+  }
+
+  listSkills(): Skill[] {
+    const rows = this.db.prepare("SELECT * FROM skills ORDER BY name COLLATE NOCASE ASC").all() as Array<Record<string, unknown>>;
+    return rows.map(rowToSkill);
+  }
+
+  getSkill(identifier: string): Skill | null {
+    const row = this.db.prepare("SELECT * FROM skills WHERE id = ? OR name = ? COLLATE NOCASE").get(identifier, identifier) as Record<string, unknown> | undefined;
+    return row ? rowToSkill(row) : null;
+  }
+
+  saveSkill(input: { id?: string; name: string; description?: string; body: string }): Skill {
+    const name = input.name.trim();
+    if (!name) throw new UsageError("Skill name cannot be empty.");
+    if (!input.body.trim()) throw new UsageError("Skill body cannot be empty.");
+    const existing = input.id ? this.getSkill(input.id) : this.getSkill(name);
+    const now = Date.now();
+    const skill: Skill = {
+      id: existing?.id ?? crypto.randomUUID(),
+      name: name.slice(0, 120),
+      description: (input.description ?? "").trim().slice(0, 300),
+      body: input.body.slice(0, 200_000),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO skills(id, name, description, body, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, body = excluded.body, updated_at = excluded.updated_at`,
+        )
+        .run(skill.id, skill.name, skill.description, skill.body, skill.createdAt, skill.updatedAt);
+    } catch (err) {
+      if (String((err as Error).message).includes("UNIQUE")) throw new UsageError(`A skill named "${name}" already exists.`);
+      throw err;
+    }
+    return skill;
+  }
+
+  deleteSkill(identifier: string): boolean {
+    const skill = this.getSkill(identifier);
+    if (!skill) return false;
+    for (const session of this.listSessions(10_000)) {
+      if (session.skillIds.includes(skill.id)) {
+        this.updateSession(session.id, { skillIds: session.skillIds.filter((id) => id !== skill.id) });
+      }
+    }
+    return Number(this.db.prepare("DELETE FROM skills WHERE id = ?").run(skill.id).changes) > 0;
   }
 
   deleteSession(id: string): boolean {

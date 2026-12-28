@@ -49,9 +49,13 @@ interface RequestOptions {
   headers?: Record<string, string>;
 }
 
+export type FallbackContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
 export interface FallbackMessage {
   role: "system" | "user" | "assistant";
-  content: string;
+  content: string | FallbackContentPart[];
 }
 
 export interface FallbackChatOptions {
