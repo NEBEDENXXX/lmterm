@@ -156,8 +156,14 @@ test("TUI assigns a model from the drawer and sends a message with Enter", async
     h.setup.mockInput.pressEnter();
     const first = await waitFrame(h.setup, (f) => f.includes("Hello from the mock model!"));
     assert.match(first, /Hello TUI/);
-    assert.match(first, /Thinking about the greeting/);
+    assert.match(first, /Thinking ·/);
+    assert.doesNotMatch(first, /Thinking about the greeting/);
     assert.match(first, /test\/chat-model/);
+    const thinkingLine = first.split("\n").findIndex((line) => line.includes("Thinking ·"));
+    assert.ok(thinkingLine >= 0);
+    await h.setup.mockMouse.click(first.split("\n")[thinkingLine]!.indexOf("Thinking") + 1, thinkingLine);
+    const expanded = await waitFrame(h.setup, (f) => f.includes("Thinking about the greeting"));
+    assert.match(expanded, /▾ Thinking/);
 
     await waitFor(() => {
       const current = h.ctx.library.listSessions(10);
@@ -482,6 +488,7 @@ test("TUI Ctrl+C during generation cancels it and keeps the partial answer", asy
   });
   try {
     await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    h.setup.mockInput.pressTab();
     h.setup.mockInput.pressTab();
     h.setup.mockInput.pressTab();
     h.setup.mockInput.pressEnter();

@@ -73,6 +73,7 @@ import {
 import stringWidth from "string-width";
 
 type NoticeTone = "info" | "success" | "warning" | "error";
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 type PanelFocus = "input" | "transcript" | "sessions" | "models" | "system";
 type DrawerTab = "chats" | "models" | "system";
 
@@ -151,6 +152,11 @@ function clockTime(ms: number): string {
 function clipLine(text: string, width: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length <= width ? clean : `${clean.slice(0, Math.max(1, width - 1))}…`;
+}
+
+function thinkingSeconds(ms: number | undefined): string {
+  if (ms === undefined || ms <= 0) return "";
+  return ` · ${(ms / 1000).toFixed(1)}s`;
 }
 
 function phaseLabel(phase: DraftPhase): string {
@@ -273,6 +279,7 @@ const KEYBINDING_LABELS: Array<[keyof TuiKeybindings, string]> = [
   ["chooseModel", "Choose model (alt)"],
   ["searchModels", "Search models"],
   ["messageActions", "Message actions"],
+  ["copySelection", "Copy selection"],
 ];
 
 function keyMatchesBinding(key: KeyEvent, binding: string): boolean {
@@ -320,6 +327,7 @@ export class TuiApp {
   private slashText!: TextRenderable;
   private inputArea!: BoxRenderable;
   private noticeRow!: TextRenderable;
+  private modelLine!: TextRenderable;
   private textarea!: TextareaRenderable;
   private drawerBox!: BoxRenderable;
   private drawerTabsBox!: BoxRenderable;
@@ -353,10 +361,15 @@ export class TuiApp {
   private drawerTab: DrawerTab = "chats";
   private sessionIndex = 0;
   private modelIndex = 0;
+  private transcriptIndex = 0;
   private generating = false;
   private draft: ChatDraft | null = null;
   private draftWidgets: DraftWidgets | null = null;
   private pendingEditId: number | null = null;
+  private readonly drafts = new Map<string, string>();
+  private readonly messageRows = new Map<number, BoxRenderable>();
+  private readonly thinkingState = new Map<string, Map<number, boolean>>();
+  private animationTimer: NodeJS.Timeout | null = null;
   private lastCtrlCAt = 0;
   private lastParamIndex = 0;
   private slashMatches: SlashCommandDef[] = [];
@@ -430,6 +443,7 @@ export class TuiApp {
     if (this.healthTimer) clearInterval(this.healthTimer);
     if (this.noticeTimer) clearTimeout(this.noticeTimer);
     if (this.downloadTimer) clearInterval(this.downloadTimer);
+    this.stopDraftAnimation();
     this.monitorTimer = null;
     this.healthTimer = null;
     this.noticeTimer = null;
@@ -626,7 +640,7 @@ export class TuiApp {
     this.inputArea = new BoxRenderable(this.renderer, {
       id: "lmterm-input-area",
       width: "100%",
-      height: 4,
+      height: 5,
       flexShrink: 0,
       flexDirection: "column",
       backgroundColor: c.bg,
@@ -664,9 +678,23 @@ export class TuiApp {
       ],
     });
     this.textarea.onSubmit = () => this.submitInput();
-    this.textarea.onContentChange = () => this.refreshSlashPalette();
+    this.textarea.onContentChange = () => {
+      this.drafts.set(this.activeSessionId, this.textarea.plainText);
+      this.refreshSlashPalette();
+    };
+    this.modelLine = new TextRenderable(this.renderer, {
+      id: "lmterm-model-line",
+      content: "",
+      width: "100%",
+      height: 1,
+      wrapMode: "none",
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.openModelPicker();
+      },
+    });
     this.inputArea.add(this.noticeRow);
     this.inputArea.add(this.textarea);
+    this.inputArea.add(this.modelLine);
     this.mainBox.add(this.inputArea);
 
     this.drawerBox = new BoxRenderable(this.renderer, {
@@ -785,8 +813,32 @@ export class TuiApp {
 
   private updateChrome(): void {
     this.renderHeader();
+    this.renderModelLine();
     this.renderDrawer();
     this.updateStatus();
+  }
+
+  private renderModelLine(): void {
+    if (!this.modelLine) return;
+    const c = this.colors;
+    if (!this.ctx.config.tui.showModelLine) {
+      this.modelLine.content = "";
+      this.modelLine.visible = false;
+      return;
+    }
+    this.modelLine.visible = true;
+    const session = this.activeSession;
+    const model = session.model ? this.models.find((item) => item.key === session.model) : undefined;
+    const name = model?.display_name ?? session.model ?? "auto";
+    const state = model ? (modelLoaded(model) ? "loaded" : "not loaded") : "no model selected";
+    const parts: ChunkPart[] = [
+      [" ◇ model ", { fg: c.dim }],
+      [truncate(name, 46), { fg: session.model ? c.text : c.muted, bold: true }],
+      [`  ${state}`, { fg: model ? (modelLoaded(model) ? c.success : c.dim) : c.warning }],
+    ];
+    if (session.generation.reasoning) parts.push([`  · reasoning ${session.generation.reasoning}`, { fg: c.dim }]);
+    parts.push([`   click or ${this.shortcutLabel("modelPicker")} to switch`, { fg: c.dim }]);
+    this.modelLine.content = styled(parts);
   }
 
   private renderHeader(): void {
@@ -939,6 +991,14 @@ export class TuiApp {
       this.focusInput();
       return;
     }
+    if (focus === "transcript") {
+      this.drawerOpen = false;
+      this.focus = "transcript";
+      this.transcriptIndex = clamp(this.transcriptIndex, 0, Math.max(0, this.messages.length - 1));
+      this.updateFocus();
+      this.rebuildTranscript(false);
+      return;
+    }
     this.openDrawer(focus === "sessions" ? "chats" : focus === "models" ? "models" : "system");
   }
 
@@ -954,7 +1014,7 @@ export class TuiApp {
   }
 
   private cycleFocus(dir: 1 | -1): void {
-    const order: PanelFocus[] = ["input", "sessions", "models"];
+    const order: PanelFocus[] = ["input", "transcript", "sessions", "models"];
     const idx = order.indexOf(this.focus);
     const next = idx < 0 ? (dir > 0 ? "input" : "models") : order[(idx + dir + order.length) % order.length]!;
     this.setFocus(next);
@@ -1264,6 +1324,7 @@ export class TuiApp {
   private rebuildTranscript(scrollBottom: boolean): void {
     if (!this.transcript) return;
     this.draftWidgets = null;
+    this.messageRows.clear();
     clearChildren(this.transcript);
     for (const message of this.messages) this.appendMessageBlock(message);
     if (this.generating && this.draft) this.mountDraftBlock();
@@ -1285,8 +1346,11 @@ export class TuiApp {
       flexDirection: "column",
       marginBottom: 1,
     });
+    this.messageRows.set(message.id, box);
 
     const headerParts: ChunkPart[] = [];
+    const selected = this.focus === "transcript" && this.messages[this.transcriptIndex]?.id === message.id;
+    headerParts.push([selected ? "›" : " ", { fg: c.accent, bold: true }]);
     if (message.role === "user") {
       headerParts.push(["▌ ", { fg: c.accent }], ["You", { fg: c.user, bold: true }], [`  ${clockTime(message.createdAt)}`, { fg: c.dim }]);
     } else {
@@ -1318,18 +1382,32 @@ export class TuiApp {
 
     if (message.role === "assistant") {
       if (this.ctx.config.tui.showReasoning && message.reasoning.trim()) {
-        box.add(
-          new TextRenderable(this.renderer, {
-            id: `lmterm-msg-${message.id}-reasoning`,
-            content: styled([
-              ["Reasoning\n", { fg: c.muted, italic: true }],
-              [message.reasoning, { fg: c.reasoning }],
-            ]),
-            width: "100%",
-            height: "auto",
-            wrapMode: "word",
-          }),
-        );
+        const expanded = this.thinkingExpanded(message.id);
+        const label = `${expanded ? "▾" : "▸"} Thinking${thinkingSeconds(message.meta.reasoningMs)}${expanded ? "" : "  · click to expand"}`;
+        const row = new TextRenderable(this.renderer, {
+          id: `lmterm-msg-${message.id}-thinking`,
+          content: plainStyled(label, { fg: c.muted, italic: true }),
+          width: "100%",
+          height: 1,
+          wrapMode: "none",
+          onMouseDown: (event) => {
+            if (event.button !== MouseButton.LEFT) return;
+            event.stopPropagation();
+            this.toggleThinking(message.id);
+          },
+        });
+        box.add(row);
+        if (expanded) {
+          box.add(
+            new TextRenderable(this.renderer, {
+              id: `lmterm-msg-${message.id}-reasoning`,
+              content: plainStyled(message.reasoning, { fg: c.reasoning }),
+              width: "100%",
+              height: "auto",
+              wrapMode: "word",
+            }),
+          );
+        }
       }
       const tools = toolCallLines(outputFromMessage(message));
       if (this.ctx.config.tui.showToolCalls && tools.length > 0) {
@@ -1388,6 +1466,24 @@ export class TuiApp {
     this.transcript.add(box);
   }
 
+  private startDraftAnimation(): void {
+    this.stopDraftAnimation();
+    if (!this.ctx.config.tui.animations) return;
+    this.animationTimer = setInterval(() => {
+      if (this.disposed || !this.draft) {
+        this.stopDraftAnimation();
+        return;
+      }
+      this.applyDraftWidgets(this.draft);
+      this.updateStatus();
+    }, 120);
+  }
+
+  private stopDraftAnimation(): void {
+    if (this.animationTimer) clearInterval(this.animationTimer);
+    this.animationTimer = null;
+  }
+
   private mountDraftBlock(): void {
     const d = this.draft;
     if (!d) return;
@@ -1440,14 +1536,17 @@ export class TuiApp {
     this.transcript.add(box);
     this.draftWidgets = { box, header, reasoning, tools, content, error };
     this.applyDraftWidgets(d);
+    this.startDraftAnimation();
   }
 
   private applyDraftWidgets(d: ChatDraft): void {
     const w = this.draftWidgets;
     if (!w) return;
     const c = this.colors;
+    const active = d.phase !== "done" && d.phase !== "error" && d.phase !== "cancelled";
+    const spin = this.ctx.config.tui.animations && active ? SPINNER_FRAMES[Math.floor(Date.now() / 100) % SPINNER_FRAMES.length]! : "●";
     const headerParts: ChunkPart[] = [
-      ["▌ ", { fg: c.accent }],
+      [`${spin} `, { fg: c.accent }],
       ["Assistant", { fg: c.assistant, bold: true }],
       [`  ${d.model || "auto"}`, { fg: c.dim }],
       [`  · ${phaseLabel(d.phase)}`, { fg: d.phase === "error" ? c.error : c.accent }],
@@ -1457,8 +1556,9 @@ export class TuiApp {
 
     if (this.ctx.config.tui.showReasoning && d.reasoning.trim()) {
       w.reasoning.visible = true;
+      const thinkingMs = d.reasoningStartedAt !== undefined ? Date.now() - d.reasoningStartedAt : undefined;
       w.reasoning.content = styled([
-        ["Reasoning\n", { fg: c.muted, italic: true }],
+        [`${active ? spin : "▾"} Thinking${active ? "" : thinkingSeconds(d.reasoningMs ?? thinkingMs)}\n`, { fg: c.muted, italic: true }],
         [d.reasoning, { fg: c.reasoning }],
       ]);
     } else {
@@ -1561,6 +1661,40 @@ export class TuiApp {
       return;
     }
 
+    if (this.focus === "transcript") {
+      const message = this.messages[this.transcriptIndex];
+      if (name === "up" || (plain && name === "k")) {
+        key.preventDefault();
+        this.moveTranscriptSelection(-1);
+      } else if (name === "down" || (plain && name === "j")) {
+        key.preventDefault();
+        this.moveTranscriptSelection(1);
+      } else if (name === "return" || name === "kpenter" || name === "linefeed") {
+        key.preventDefault();
+        if (message) this.openMessageActionMenu(message);
+      } else if (plain && message) {
+        if (name === "t" && message.reasoning.trim()) {
+          key.preventDefault();
+          this.toggleThinking(message.id);
+        } else if (name === "c") {
+          key.preventDefault();
+          this.copyText(message.content || message.reasoning, "Message copied");
+        } else if (name === "e") {
+          key.preventDefault();
+          this.beginEditMessage(message);
+        } else if (name === "g") {
+          key.preventDefault();
+          this.regenerateFromMessage(message);
+        } else if (name === "b") {
+          key.preventDefault();
+          this.branchFromMessage(message);
+        } else if (name === "d") {
+          key.preventDefault();
+          this.confirmDeleteFromMessage(message);
+        }
+      }
+      return;
+    }
     if (this.focus === "sessions") {
       if (name === "up" || (plain && name === "k")) {
         key.preventDefault();
@@ -1643,6 +1777,20 @@ export class TuiApp {
     this.pendingEditId = null;
     this.textarea.setText("");
     this.updateStatus();
+  }
+
+  private moveTranscriptSelection(delta: number): void {
+    if (this.messages.length === 0) return;
+    this.transcriptIndex = clamp(this.transcriptIndex + delta, 0, this.messages.length - 1);
+    this.rebuildTranscript(false);
+    const message = this.messages[this.transcriptIndex];
+    if (message) {
+      try {
+        const box = this.messageRows.get(message.id);
+        if (box) this.transcript.scrollChildIntoView(box, { align: "nearest" });
+      } catch {
+      }
+    }
   }
 
   private moveSessionSelection(delta: number): void {
@@ -1737,6 +1885,21 @@ export class TuiApp {
     });
   }
 
+  private actionCopySelection(): void {
+    try {
+      const text = this.renderer.getSelection()?.getSelectedText() ?? "";
+      if (!text.trim()) {
+        this.notify("Select text with the mouse first, or use message actions to copy a whole message.", "warning", 4000);
+        return;
+      }
+      const ok = this.renderer.copyToClipboardOSC52(text, ClipboardTarget.Clipboard);
+      if (ok) this.notify(`Copied ${text.length} selected characters (OSC 52).`, "success", 3000);
+      else this.notify("Clipboard copy failed or is not supported by this terminal.", "warning", 5000);
+    } catch (err) {
+      this.notify(`Clipboard copy failed: ${errorMessage(err)}`, "error");
+    }
+  }
+
   private actionCopyLast(): void {
     const last = [...this.messages].reverse().find((m) => m.role === "assistant" && m.content.trim());
     if (!last) {
@@ -1796,6 +1959,7 @@ export class TuiApp {
       return;
     }
     try {
+      this.drafts.set(this.activeSessionId, this.textarea.plainText);
       const session = createSessionWithDefaults(this.ctx.library, this.ctx.config);
       this.refreshSessionsFromLibrary(session.id);
       this.textarea.setText("");
@@ -1822,10 +1986,11 @@ export class TuiApp {
       this.notify("That session no longer exists.", "warning");
       return;
     }
+    this.drafts.set(this.activeSessionId, this.textarea.plainText);
     this.activeSessionId = id;
     const idx = this.sessions.findIndex((s) => s.id === id);
     this.sessionIndex = idx >= 0 ? idx : 0;
-    this.textarea.setText("");
+    this.textarea.setText(this.drafts.get(id) ?? "");
     this.loadActiveSession();
     this.focus = "input";
     this.syncModelIndexToSession();
@@ -1870,6 +2035,7 @@ export class TuiApp {
         this.ctx.library.deleteSession(session.id);
         this.refreshSessionsFromLibrary(deletingActive ? undefined : this.activeSessionId);
         if (deletingActive) {
+          this.drafts.delete(session.id);
           this.textarea.setText("");
           this.closeSlashPalette();
           this.loadActiveSession();
@@ -2299,6 +2465,7 @@ export class TuiApp {
       return;
     }
     const branchFrom = this.pendingEditId ?? undefined;
+    this.drafts.delete(this.activeSessionId);
     this.textarea.setText("");
     this.closeSlashPalette();
     this.pendingEditId = null;
@@ -2354,6 +2521,7 @@ export class TuiApp {
   }
 
   private finishGeneration(sessionId: string, err: unknown): void {
+    this.stopDraftAnimation();
     this.generating = false;
     this.draft = null;
     this.draftWidgets = null;
@@ -2873,6 +3041,7 @@ export class TuiApp {
       { id: "regenerate", label: "Regenerate", description: "Ask again with the same prompt", group: "Chat", binding: "regenerate", run: () => this.actionRegenerate() },
       { id: "copy-last", label: "Copy last answer", description: "Copy the last assistant message", group: "Chat", binding: "copyLast", run: () => this.actionCopyLast() },
       { id: "message-actions", label: "Message actions", description: "Copy, edit, delete, branch or regenerate a message", group: "Chat", binding: "messageActions", run: () => this.actionMessageActions() },
+      { id: "copy-selection", label: "Copy selection", description: "Copy text selected with the mouse", group: "Chat", binding: "copySelection", run: () => this.actionCopySelection() },
       { id: "sessions", label: "Chat sessions", description: "Browse and open saved chats", group: "Chat", binding: "toggleSidebar", run: () => this.openSessionPicker() },
       { id: "search", label: "Search sessions", description: "Search titles and message text", group: "Chat", binding: "search", run: () => this.openSearchModal() },
       { id: "export", label: "Export chat", description: "Save this chat as Markdown", group: "Chat", binding: "export", run: () => this.openExportModal() },
@@ -2946,6 +3115,7 @@ export class TuiApp {
     const items: ModalItem[] = [
       { id: "copy", label: "Copy text", hint: clipLine(message.content || message.reasoning || "", 60) },
       ...(message.reasoning.trim() ? [{ id: "copy-reasoning", label: "Copy reasoning", hint: clipLine(message.reasoning, 60) }] : []),
+      ...(message.reasoning.trim() ? [{ id: "toggle-thinking", label: this.thinkingExpanded(message.id) ? "Collapse reasoning" : "Expand reasoning", hint: "show or hide the thinking block" }] : []),
       { id: "edit", label: "Edit and resend", hint: isUser ? "rewrite this message" : "only user messages can be edited", disabled: !isUser },
       { id: "branch", label: "Branch from here", hint: "copy this chat up to this message" },
       { id: "regenerate", label: "Regenerate from here", hint: isUser ? "send this prompt again" : "reuse the prompt before this answer" },
@@ -2971,6 +3141,10 @@ export class TuiApp {
       this.copyText(message.reasoning, "Reasoning copied");
       return;
     }
+    if (actionId === "toggle-thinking") {
+      this.toggleThinking(message.id);
+      return;
+    }
     if (actionId === "edit") {
       this.beginEditMessage(message);
       return;
@@ -2986,6 +3160,22 @@ export class TuiApp {
     if (actionId === "delete") {
       this.confirmDeleteFromMessage(message);
     }
+  }
+
+  private thinkingExpanded(messageId: number): boolean {
+    const state = this.thinkingState.get(this.activeSessionId);
+    if (state?.has(messageId)) return Boolean(state.get(messageId));
+    return !this.ctx.config.tui.thinkingCollapsed;
+  }
+
+  private toggleThinking(messageId: number): void {
+    let state = this.thinkingState.get(this.activeSessionId);
+    if (!state) {
+      state = new Map();
+      this.thinkingState.set(this.activeSessionId, state);
+    }
+    state.set(messageId, !this.thinkingExpanded(messageId));
+    this.rebuildTranscript(false);
   }
 
   private copyText(text: string, label: string): void {
@@ -3026,6 +3216,7 @@ export class TuiApp {
       return;
     }
     try {
+      this.drafts.set(this.activeSessionId, this.textarea.plainText);
       const branch = this.ctx.library.branchSession(this.activeSessionId, message.id);
       this.refreshSessionsFromLibrary(branch.id);
       this.textarea.setText("");

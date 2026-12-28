@@ -70,6 +70,7 @@ export interface TuiKeybindings {
   chooseModel: string;
   searchModels: string;
   messageActions: string;
+  copySelection: string;
 }
 
 export const DEFAULT_TUI_KEYBINDINGS: TuiKeybindings = {
@@ -95,6 +96,7 @@ export const DEFAULT_TUI_KEYBINDINGS: TuiKeybindings = {
   chooseModel: "ctrl+m",
   searchModels: "ctrl+l",
   messageActions: "ctrl+shift+a",
+  copySelection: "ctrl+shift+c",
 };
 
 export type SessionSort = "updated" | "created" | "title";
@@ -275,6 +277,7 @@ const keybindingsSchema = z
     chooseModel: keybindingValueSchema,
     searchModels: keybindingValueSchema,
     messageActions: keybindingValueSchema,
+    copySelection: keybindingValueSchema,
   })
   .strict()
   .refine((bindings) => new Set(Object.values(bindings)).size === Object.keys(bindings).length, "Key bindings must be unique.");
