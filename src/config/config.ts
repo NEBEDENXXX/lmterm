@@ -111,6 +111,7 @@ export interface TuiConfig {
   thinkingCollapsed: boolean;
   animations: boolean;
   showModelLine: boolean;
+  welcomeSeen: boolean;
   monitorPanel: boolean;
   targetFps: number;
   mouse: boolean;
@@ -292,6 +293,7 @@ const tuiSchema = z.object({
   thinkingCollapsed: z.boolean(),
   animations: z.boolean(),
   showModelLine: z.boolean(),
+  welcomeSeen: z.boolean(),
   monitorPanel: z.boolean(),
   targetFps: z.number().int().min(5).max(60),
   mouse: z.boolean(),
@@ -334,6 +336,7 @@ export const DEFAULT_CONFIG: AppConfig = {
     thinkingCollapsed: true,
     animations: true,
     showModelLine: true,
+    welcomeSeen: false,
     monitorPanel: true,
     targetFps: 30,
     mouse: true,

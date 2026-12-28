@@ -462,6 +462,16 @@ export class TuiApp {
     }
 
     this.buildLayout();
+    if (!this.ctx.config.tui.welcomeSeen) {
+      const next = structuredClone(this.ctx.config);
+      next.tui.welcomeSeen = true;
+      this.ctx.config = next;
+      try {
+        writeConfigFile(this.ctx.paths, next);
+      } catch {
+      }
+      this.notify("Welcome. Ctrl+K opens the command palette, Tab moves between panels, F1 lists every shortcut.", "info", 9000);
+    }
     this.modal = new ModalHost(
       this.renderer,
       this.colors,
@@ -1059,7 +1069,7 @@ export class TuiApp {
       this.noticeRow.content = plainStyled(` ○ LM Studio is unreachable — ${truncate(this.headerDetail, width - 30)}`, { fg: this.colors.error });
       return;
     }
-    this.noticeRow.content = plainStyled("", {});
+    this.noticeRow.content = plainStyled(` Ctrl+K commands · / slash commands · ${this.shortcutLabel("help")} help`, { fg: this.colors.dim });
   }
 
   private notify(text: string, tone: NoticeTone = "info", ttlMs = 6000): void {
@@ -2504,6 +2514,9 @@ export class TuiApp {
       "                     Buttons: new, find, dir, move, pin, ren, del · keys: n / f m p r d s /",
       "  Right panel        Tabs: models · prompt · presets · mcp · skills · system (click or press 1-6)",
       "  Right-click a message  Copy, edit, branch, regenerate or delete it",
+      "  Transcript focus   j/k or ↑/↓ pick a message · Enter actions · t thinking · c copy",
+      "                     e edit · g regenerate · b branch · d delete · Ctrl+Shift+C copies a mouse selection",
+      `  Attachments        ${this.shortcutLabel("attach")} attach a file · click a chip to remove it · /attach <path>`,
       "  ↑ / ↓ or j / k     Move in the open drawer list",
       "  PgUp / PgDn        Scroll the transcript · mouse wheel scrolls chats and system too",
       ...this.actions().map((action) => {
