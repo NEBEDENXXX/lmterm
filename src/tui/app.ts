@@ -1703,7 +1703,8 @@ export class TuiApp {
       "  /                  Slash commands: opens a palette; ↑/↓ select, Tab complete, Enter run",
       "",
       "SLASH COMMANDS",
-      "  /help /new /model [name] /models /preset [name] /params",
+      "  /help /new /model [name] /models /load [model] /unload [model]",
+      "  /download [model] /preset [name] /params /param <name> [value]",
       "  /system [prompt] /reasoning <mode> /status /sessions /search [query]",
       "  /rename [title] /delete /export [path] /copy /mcp /refresh /quit",
       "  /server status | /server start | /server stop",
@@ -2020,7 +2021,8 @@ export class TuiApp {
         name: "system", args: "[prompt]", description: "Show editor or set the session system prompt",
         run: (args) => {
           if (!args) return this.promptEditParam(PARAM_FIELDS.findIndex((field) => field.key === "systemPrompt"));
-          const updated = setSessionSystemPrompt(this.ctx.library, this.activeSessionId, args === "--clear" ? "" : args);
+          const prompt = this.unquoteSlashArg(args);
+          const updated = setSessionSystemPrompt(this.ctx.library, this.activeSessionId, prompt === "--clear" ? "" : prompt);
           const index = this.sessions.findIndex((session) => session.id === updated.id);
           if (index >= 0) this.sessions[index] = updated;
           this.updateChrome();

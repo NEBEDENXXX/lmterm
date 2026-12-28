@@ -223,7 +223,7 @@ test("TUI slash palette completes a command and slash commands manage the active
     await h.setup.mockInput.typeText("/new");
     h.setup.mockInput.pressEnter();
     await waitFor(() => h.ctx.library.listSessions(10).length === 2);
-    await h.setup.mockInput.typeText("/system Keep answers brief");
+    await h.setup.mockInput.typeText('/system "Keep answers brief"');
     h.setup.mockInput.pressEnter();
     await waitFor(() => h.ctx.library.listSessions(10)[0]!.systemPrompt === "Keep answers brief");
 
