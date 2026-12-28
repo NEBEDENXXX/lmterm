@@ -30,6 +30,7 @@ import {
   type AppConfig,
   type GenerationParams,
   type ReasoningMode,
+  type SessionSort,
   type ThemeColors,
   type TuiKeybindings,
 } from "../config/config.js";
@@ -43,6 +44,7 @@ import {
 import {
   providerLabel,
   type DownloadRecord,
+  type Folder,
   type Message,
   type Session,
   type SessionIntegration,
@@ -75,7 +77,7 @@ import stringWidth from "string-width";
 type NoticeTone = "info" | "success" | "warning" | "error";
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 type PanelFocus = "input" | "transcript" | "sessions" | "models" | "system";
-type DrawerTab = "chats" | "models" | "system";
+type DrawerTab = "models" | "system";
 
 interface NoticeState {
   text: string;
@@ -136,6 +138,10 @@ interface AppAction {
   binding?: keyof TuiKeybindings;
   run: () => void | Promise<void>;
 }
+
+type SidebarRow =
+  | { kind: "folder"; id: string; label: string; collapsed: boolean; depth: number }
+  | { kind: "session"; id: string; label: string; folderId: string | null; depth: number; pinned: boolean };
 
 export interface TuiAppOptions {
   ownsRenderer?: boolean;
@@ -321,6 +327,10 @@ export class TuiApp {
   private headerStatus!: TextRenderable;
   private headerBox!: BoxRenderable;
   private bodyBox!: BoxRenderable;
+  private leftBox!: BoxRenderable;
+  private leftHeader!: TextRenderable;
+  private leftScroll!: ScrollBoxRenderable;
+  private leftActions!: BoxRenderable;
   private mainBox!: BoxRenderable;
   private transcript!: ScrollBoxRenderable;
   private slashBox!: BoxRenderable;
@@ -331,7 +341,6 @@ export class TuiApp {
   private textarea!: TextareaRenderable;
   private drawerBox!: BoxRenderable;
   private drawerTabsBox!: BoxRenderable;
-  private drawerChatsTab!: TextRenderable;
   private drawerModelsTab!: TextRenderable;
   private drawerSystemTab!: TextRenderable;
   private drawerClose!: TextRenderable;
@@ -339,6 +348,8 @@ export class TuiApp {
   private drawerActionsBox!: BoxRenderable;
 
   private sessions: Session[] = [];
+  private folders: Folder[] = [];
+  private sidebarRows: SidebarRow[] = [];
   private activeSessionId = "";
   private messages: Message[] = [];
   private models: ModelInfo[] = [];
@@ -358,7 +369,7 @@ export class TuiApp {
 
   private focus: PanelFocus = "input";
   private drawerOpen = false;
-  private drawerTab: DrawerTab = "chats";
+  private drawerTab: DrawerTab = "models";
   private sessionIndex = 0;
   private modelIndex = 0;
   private transcriptIndex = 0;
@@ -422,6 +433,7 @@ export class TuiApp {
       const created = createSessionWithDefaults(this.ctx.library, this.ctx.config);
       this.sessions = [created];
     }
+    this.folders = this.ctx.library.listFolders();
     this.activeSessionId = this.sessions[0]!.id;
     this.sessionIndex = 0;
     this.loadActiveSession();
@@ -497,6 +509,10 @@ export class TuiApp {
     this.messages = this.ctx.library.listMessages(this.activeSessionId);
     this.draftWidgets = null;
     this.pendingEditId = null;
+    this.transcriptIndex = Math.max(0, this.messages.length - 1);
+    this.sidebarRows = this.buildSidebarRows();
+    const rowIndex = this.sidebarRows.findIndex((row) => row.kind === "session" && row.id === this.activeSessionId);
+    if (rowIndex >= 0) this.sessionIndex = rowIndex;
     this.rebuildTranscript(true);
   }
 
@@ -537,7 +553,7 @@ export class TuiApp {
       wrapMode: "none",
       bg: c.bgAlt,
       onMouseDown: (event) => {
-        if (event.button === MouseButton.LEFT) this.openDrawer("chats");
+        if (event.button === MouseButton.LEFT) this.focusSidebar();
       },
     });
     this.headerBox.add(this.headerTitle);
@@ -562,7 +578,7 @@ export class TuiApp {
       this.headerBox.add(button);
     };
     addHeaderAction("+ new", "new", () => void this.actionNewSession());
-    addHeaderAction("chats", "chats", () => this.openDrawer("chats"));
+    addHeaderAction("chats", "chats", () => this.focusSidebar());
     addHeaderAction("models", "models", () => this.openDrawer("models"));
     addHeaderAction("settings", "settings", () => this.openSettingsModal());
     addHeaderAction("menu", "menu", () => this.openCommandMenu());
@@ -587,6 +603,54 @@ export class TuiApp {
       backgroundColor: c.bg,
     });
     this.root.add(this.bodyBox);
+
+    this.leftBox = new BoxRenderable(this.renderer, {
+      id: "lmterm-sidebar",
+      width: this.leftWidth(),
+      height: "100%",
+      flexShrink: 0,
+      flexDirection: "column",
+      border: true,
+      borderColor: c.border,
+      backgroundColor: c.panel,
+      paddingLeft: 1,
+      paddingRight: 1,
+      visible: true,
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT && this.ctx.config.tui.leftCollapsed) this.focusSidebar();
+      },
+    });
+    this.leftHeader = new TextRenderable(this.renderer, {
+      id: "lmterm-sidebar-header",
+      content: "",
+      width: "100%",
+      height: 1,
+      wrapMode: "none",
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.cycleSortMode();
+      },
+    });
+    this.leftScroll = new ScrollBoxRenderable(this.renderer, {
+      id: "lmterm-sidebar-scroll",
+      width: "100%",
+      flexGrow: 1,
+      minHeight: 1,
+      scrollY: true,
+      scrollX: false,
+      stickyScroll: false,
+      backgroundColor: "transparent",
+    });
+    this.leftActions = new BoxRenderable(this.renderer, {
+      id: "lmterm-sidebar-actions",
+      width: "100%",
+      height: 1,
+      flexShrink: 0,
+      flexDirection: "row",
+    });
+    this.leftBox.add(this.leftHeader);
+    this.leftBox.add(this.leftScroll);
+    this.leftBox.add(this.leftActions);
+    this.bodyBox.add(this.leftBox);
 
     this.mainBox = new BoxRenderable(this.renderer, {
       id: "lmterm-main",
@@ -740,7 +804,6 @@ export class TuiApp {
       this.drawerTabsBox.add(tab);
       return tab;
     };
-    this.drawerChatsTab = makeDrawerTab("lmterm-drawer-tab-chats", () => this.openDrawer("chats"));
     this.drawerModelsTab = makeDrawerTab("lmterm-drawer-tab-models", () => this.openDrawer("models"));
     this.drawerSystemTab = makeDrawerTab("lmterm-drawer-tab-system", () => this.openDrawer("system"));
     const spacer = new BoxRenderable(this.renderer, {
@@ -798,7 +861,15 @@ export class TuiApp {
     return Math.min(configured, Math.max(20, width - 2));
   }
 
+  private leftWidth(): number {
+    if (this.ctx.config.tui.leftCollapsed) return 4;
+    const total = this.renderer.width || 80;
+    const configured = clamp(this.ctx.config.tui.leftWidth, 20, 48);
+    return Math.min(configured, Math.max(16, total - 24));
+  }
+
   private applyResponsiveLayout(): void {
+    this.leftBox.width = this.leftWidth();
     this.drawerBox.width = this.drawerWidth();
     if (this.modal) this.modal.relayout();
     this.updateChrome();
@@ -814,6 +885,7 @@ export class TuiApp {
   private updateChrome(): void {
     this.renderHeader();
     this.renderModelLine();
+    this.renderSidebar();
     this.renderDrawer();
     this.updateStatus();
   }
@@ -964,15 +1036,26 @@ export class TuiApp {
 
   private openDrawer(tab: DrawerTab): void {
     if (tab === "system" && !this.ctx.config.tui.monitorPanel) return;
-    this.focus = tab === "chats" ? "sessions" : tab === "models" ? "models" : "system";
+    this.focus = tab === "models" ? "models" : "system";
     this.drawerOpen = true;
     this.drawerTab = tab;
     this.closeSlashPalette();
-    if (tab === "chats") {
-      const idx = this.sessions.findIndex((s) => s.id === this.activeSessionId);
-      this.sessionIndex = idx >= 0 ? idx : clamp(this.sessionIndex, 0, Math.max(0, this.sessions.length - 1));
-    }
     if (tab === "models") this.syncModelIndexToSession();
+    this.updateFocus();
+  }
+
+  private focusSidebar(): void {
+    this.drawerOpen = false;
+    if (this.ctx.config.tui.leftCollapsed) {
+      const next = structuredClone(this.ctx.config);
+      next.tui.leftCollapsed = false;
+      this.ctx.config = next;
+      this.savePreferences(next, "Chat sidebar");
+    }
+    this.focus = "sessions";
+    this.sidebarRows = this.buildSidebarRows();
+    const idx = this.sidebarRows.findIndex((row) => row.kind === "session" && row.id === this.activeSessionId);
+    this.sessionIndex = idx >= 0 ? idx : clamp(this.sessionIndex, 0, Math.max(0, this.sidebarRows.length - 1));
     this.updateFocus();
   }
 
@@ -999,17 +1082,25 @@ export class TuiApp {
       this.rebuildTranscript(false);
       return;
     }
-    this.openDrawer(focus === "sessions" ? "chats" : focus === "models" ? "models" : "system");
+    if (focus === "sessions") {
+      this.focusSidebar();
+      return;
+    }
+    this.openDrawer(focus === "models" ? "models" : "system");
   }
 
   private updateFocus(): void {
     if (!this.textarea) return;
     const modalOpen = Boolean(this.modal?.isOpen);
     if (this.drawerOpen && this.focus === "input") this.drawerOpen = false;
+    this.leftBox.visible = true;
+    this.leftBox.width = this.leftWidth();
+    this.leftBox.borderColor = this.focus === "sessions" ? this.colors.borderFocus : this.colors.border;
     this.drawerBox.visible = this.drawerOpen;
     this.drawerBox.borderColor = this.focus === "input" ? this.colors.border : this.colors.borderFocus;
     if (this.focus === "input" && !modalOpen) this.textarea.focus();
     else this.textarea.blur();
+    this.renderSidebar();
     this.renderDrawer();
   }
 
@@ -1033,7 +1124,7 @@ export class TuiApp {
   }
 
   private renderDrawerTabs(): void {
-    if (!this.drawerChatsTab || !this.drawerModelsTab || !this.drawerSystemTab) return;
+    if (!this.drawerModelsTab || !this.drawerSystemTab) return;
     const c = this.colors;
     const active = this.drawerTab;
     const loadedCount = this.models.filter((m) => modelLoaded(m)).length;
@@ -1043,7 +1134,6 @@ export class TuiApp {
         bg: selected ? c.accentSoft : c.panel,
         bold: selected,
       });
-    this.drawerChatsTab.content = tabText("chats", active === "chats");
     this.drawerModelsTab.content = tabText(`models ${loadedCount}/${this.models.length}`, active === "models");
     this.drawerSystemTab.content = tabText("system", active === "system");
     this.drawerSystemTab.visible = this.ctx.config.tui.monitorPanel;
@@ -1082,18 +1172,81 @@ export class TuiApp {
     clearChildren(this.drawerActionsBox);
     if (!this.drawerOpen) return;
     const inner = Math.max(8, width - 4);
-    if (this.drawerTab === "chats") this.renderChatsDrawer(inner);
-    else if (this.drawerTab === "models") this.renderModelsDrawer(inner);
+    if (this.drawerTab === "models") this.renderModelsDrawer(inner);
     else this.renderSystemDrawer(inner);
   }
 
-  private renderChatsDrawer(inner: number): void {
+  private sortedSessions(): Session[] {
+    const mode = this.ctx.config.tui.sortMode;
+    const list = [...this.sessions];
+    list.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (mode === "title") return (a.title || "").localeCompare(b.title || "", undefined, { sensitivity: "base" }) || b.updatedAt - a.updatedAt;
+      if (mode === "created") return b.createdAt - a.createdAt;
+      return b.updatedAt - a.updatedAt;
+    });
+    return list;
+  }
+
+  private sidebarSessionRow(session: Session, depth: number): SidebarRow {
+    return { kind: "session", id: session.id, label: session.title || "New chat", folderId: session.folderId, depth, pinned: session.pinned };
+  }
+
+  private buildSidebarRows(): SidebarRow[] {
+    const sessions = this.sortedSessions();
+    const rows: SidebarRow[] = [];
+    for (const folder of this.folders) {
+      rows.push({ kind: "folder", id: folder.id, label: folder.name, collapsed: folder.collapsed, depth: 0 });
+      if (folder.collapsed) continue;
+      for (const session of sessions.filter((item) => item.folderId === folder.id)) rows.push(this.sidebarSessionRow(session, 1));
+    }
+    for (const session of sessions.filter((item) => !item.folderId || !this.folders.some((folder) => folder.id === item.folderId))) {
+      rows.push(this.sidebarSessionRow(session, 0));
+    }
+    return rows;
+  }
+
+  private renderSidebar(): void {
+    if (!this.leftBox || !this.leftScroll) return;
     const c = this.colors;
-    if (this.sessions.length === 0) {
-      this.drawerScroll.add(
+    this.sidebarRows = this.buildSidebarRows();
+    this.sessionIndex = clamp(this.sessionIndex, 0, Math.max(0, this.sidebarRows.length - 1));
+    const sortLabel = this.ctx.config.tui.sortMode;
+    this.leftHeader.content = styled([
+      [` chats`, { fg: c.accent, bold: true }],
+      [` · ${sortLabel} `, { fg: c.dim }],
+      [`${this.sessions.length}`, { fg: c.muted }],
+    ]);
+    clearChildren(this.leftScroll);
+    clearChildren(this.leftActions);
+    if (!this.leftBox.visible) return;
+    if (this.ctx.config.tui.leftCollapsed) {
+      this.leftHeader.content = "";
+      this.leftBox.paddingLeft = 0;
+      this.leftBox.paddingRight = 0;
+      const expand = new TextRenderable(this.renderer, {
+        id: "lmterm-sidebar-expand",
+        content: plainStyled(" »", { fg: c.muted, bold: true }),
+        width: "100%",
+        height: 1,
+        wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button !== MouseButton.LEFT) return;
+          event.stopPropagation();
+          this.focusSidebar();
+        },
+      });
+      this.leftScroll.add(expand);
+      return;
+    }
+    this.leftBox.paddingLeft = 1;
+    this.leftBox.paddingRight = 1;
+    const inner = Math.max(8, this.leftWidth() - 4);
+    if (this.sidebarRows.length === 0) {
+      this.leftScroll.add(
         new TextRenderable(this.renderer, {
-          id: "lmterm-session-empty",
-          content: plainStyled(truncate("  no chats yet", inner), { fg: c.dim }),
+          id: "lmterm-sidebar-empty",
+          content: plainStyled("  no chats yet", { fg: c.dim }),
           width: "100%",
           height: 1,
           wrapMode: "none",
@@ -1101,57 +1254,256 @@ export class TuiApp {
       );
     }
     let selectedRow: TextRenderable | null = null;
-    this.sessions.forEach((session, i) => {
-      const selected = i === this.sessionIndex && this.focus === "sessions";
-      const active = session.id === this.activeSessionId;
-      const marker = selected ? "› " : active ? "• " : "  ";
-      const title = session.title || "New chat";
-      const rel = ` ${formatRelativeTime(session.updatedAt)}`;
-      const titleWidth = Math.max(4, inner - stringWidth(marker) - stringWidth(rel));
-      const text = padEndDisplay(`${marker}${truncate(title, titleWidth)}${rel}`, inner);
+    this.sidebarRows.forEach((row, index) => {
+      const selected = index === this.sessionIndex && this.focus === "sessions";
+      const indent = "  ".repeat(row.depth);
       let normal;
-      if (selected) {
-        normal = plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true });
-      } else if (active) {
-        normal = plainStyled(text, { fg: c.text, bold: true });
+      let text: string;
+      if (row.kind === "folder") {
+        const count = this.sessions.filter((session) => session.folderId === row.id).length;
+        const arrow = row.collapsed ? "▸" : "▾";
+        text = padEndDisplay(`${indent}${arrow} ${truncate(row.label, Math.max(4, inner - 6))} ${count}`, inner);
+        normal = plainStyled(text, { fg: selected ? c.selectedFg : c.text, bg: selected ? c.selectedBg : undefined, bold: true });
       } else {
-        normal = styled([
-          [marker, { fg: c.dim }],
-          [truncate(title, titleWidth), { fg: c.muted }],
-          [padEndDisplay(rel, Math.max(0, inner - stringWidth(marker) - stringWidth(truncate(title, titleWidth)))), { fg: c.dim }],
-        ]);
+        const active = row.id === this.activeSessionId;
+        const marker = selected ? "› " : active ? "• " : "  ";
+        const pin = row.pinned ? "★ " : "";
+        const titleWidth = Math.max(4, inner - stringWidth(indent) - stringWidth(marker) - stringWidth(pin));
+        text = padEndDisplay(`${indent}${marker}${pin}${truncate(row.label, titleWidth)}`, inner);
+        normal = selected
+          ? plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true })
+          : styled([
+              [`${indent}${marker}`, { fg: active ? c.accent : c.dim }],
+              [`${pin}${truncate(row.label, titleWidth)}`, { fg: active ? c.text : c.muted, bold: active }],
+              [" ".repeat(Math.max(0, inner - stringWidth(indent) - stringWidth(marker) - stringWidth(pin) - stringWidth(truncate(row.label, titleWidth)))), { fg: c.muted }],
+            ]);
       }
       const hovered = plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
-      const row = new TextRenderable(this.renderer, {
-        id: `lmterm-session-${session.id}`,
+      const element = new TextRenderable(this.renderer, {
+        id: `lmterm-sidebar-${row.kind}-${row.id}`,
         content: normal,
         width: "100%",
         height: 1,
         wrapMode: "none",
         onMouseDown: (event) => {
           if (event.button !== MouseButton.LEFT) return;
-          this.sessionIndex = i;
-          this.switchSession(session.id);
+          event.stopPropagation();
+          this.sessionIndex = index;
+          this.focus = "sessions";
+          if (row.kind === "folder") {
+            const folder = this.libraryFolder(row.id);
+            if (folder) this.ctx.library.setFolderCollapsed(folder.id, !folder.collapsed);
+            this.refreshSessionsFromLibrary(this.activeSessionId);
+            this.updateFocus();
+          } else {
+            this.switchSession(row.id);
+          }
         },
         onMouseOver: () => {
-          row.content = hovered;
+          element.content = hovered;
         },
         onMouseOut: () => {
-          row.content = normal;
+          element.content = normal;
         },
       });
-      this.drawerScroll.add(row);
-      if (i === this.sessionIndex) selectedRow = row;
+      this.leftScroll.add(element);
+      if (index === this.sessionIndex) selectedRow = element;
     });
     if (selectedRow) {
       try {
-        this.drawerScroll.scrollChildIntoView(selectedRow, { align: "nearest" });
+        this.leftScroll.scrollChildIntoView(selectedRow, { align: "nearest" });
       } catch {
       }
     }
-    this.addDrawerAction("+ new", "chats-new", () => void this.actionNewSession());
-    this.addDrawerAction("rename", "chats-rename", () => this.promptRenameSession());
-    this.addDrawerAction("delete", "chats-delete", () => this.promptDeleteSession());
+    this.addSidebarAction("+", "new", () => void this.actionNewSession());
+    this.addSidebarAction("find", "search", () => this.openSearchModal());
+    this.addSidebarAction("dir", "folder", () => this.promptCreateFolder());
+    this.addSidebarAction("move", "move", () => this.promptMoveSession());
+    this.addSidebarAction("pin", "pin", () => this.toggleSelectedPin());
+    this.addSidebarAction("ren", "rename", () => this.promptRenameSelected());
+    this.addSidebarAction("del", "delete", () => this.promptDeleteSelected());
+    this.addSidebarAction("‹", "narrow", () => this.resizeSidebar(-4));
+    this.addSidebarAction("›", "wider", () => this.resizeSidebar(4));
+  }
+
+  private libraryFolder(id: string): Folder | null {
+    return this.folders.find((folder) => folder.id === id) ?? null;
+  }
+
+  private addSidebarAction(label: string, id: string, action: () => void): void {
+    const c = this.colors;
+    const button = new TextRenderable(this.renderer, {
+      id: `lmterm-sidebar-action-${id}`,
+      content: plainStyled(` ${label}`, { fg: c.muted, bg: c.panel }),
+      width: "auto",
+      height: 1,
+      wrapMode: "none",
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) action();
+      },
+      onMouseOver: () => {
+        button.content = plainStyled(` ${label}`, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
+      },
+      onMouseOut: () => {
+        button.content = plainStyled(` ${label}`, { fg: c.muted, bg: c.panel });
+      },
+    });
+    this.leftActions.add(button);
+  }
+
+  private selectedSidebarRow(): SidebarRow | undefined {
+    return this.sidebarRows[this.sessionIndex];
+  }
+
+  private cycleSortMode(): void {
+    const order: SessionSort[] = ["updated", "created", "title"];
+    const current = order.indexOf(this.ctx.config.tui.sortMode);
+    const next = order[(current + 1) % order.length]!;
+    const config = structuredClone(this.ctx.config);
+    config.tui.sortMode = next;
+    this.ctx.config = config;
+    try {
+      writeConfigFile(this.ctx.paths, config);
+    } catch (err) {
+      this.notify(errorMessage(err), "error");
+    }
+    this.renderSidebar();
+    this.notify(`Chats sorted by ${next}.`, "success", 2000);
+  }
+
+  private promptCreateFolder(): void {
+    this.openInputModal({
+      title: "New folder",
+      label: "Folder name:",
+      placeholder: "Work",
+      help: "Enter create · Esc cancel",
+      validate: (value) => {
+        const name = value.trim();
+        if (!name) return "Folder name cannot be empty.";
+        if (this.ctx.library.getFolder(name)) return `A folder named “${name}” already exists.`;
+        return null;
+      },
+      onSubmit: (value) => {
+        try {
+          const folder = this.ctx.library.createFolder(value.trim());
+          this.folders = this.ctx.library.listFolders();
+          this.refreshSessionsFromLibrary(this.activeSessionId);
+          this.notify(`Created folder “${folder.name}”.`, "success", 2500);
+        } catch (err) {
+          this.notify(errorMessage(err), "error");
+        }
+      },
+      onCancel: () => this.focusSidebar(),
+    });
+  }
+
+  private promptMoveSession(): void {
+    const row = this.selectedSidebarRow();
+    const sessionId = row?.kind === "session" ? row.id : this.activeSessionId;
+    const session = this.sessions.find((item) => item.id === sessionId);
+    if (!session) return;
+    const items: ModalItem[] = [
+      { id: "__none__", label: "(no folder)", hint: session.folderId ? "move out of its folder" : "already unfiled" },
+      ...this.folders.map((folder) => ({ id: folder.id, label: folder.name, hint: `${this.sessions.filter((s) => s.folderId === folder.id).length} chats` })),
+    ];
+    this.openListModal({
+      title: `Move “${session.title || "New chat"}”`,
+      subtitle: "Pick a folder",
+      items,
+      maxVisible: 10,
+      selectedIndex: Math.max(0, items.findIndex((item) => item.id === (session.folderId ?? "__none__"))),
+      help: "Enter move · Esc cancel",
+      onSelect: (item) => {
+        try {
+          this.ctx.library.moveSession(session.id, item.id === "__none__" ? null : item.id);
+          this.refreshSessionsFromLibrary(this.activeSessionId);
+          this.updateChrome();
+          this.notify(item.id === "__none__" ? "Moved the chat out of its folder." : `Moved the chat to “${item.label}”.`, "success", 2500);
+        } catch (err) {
+          this.notify(errorMessage(err), "error");
+        }
+      },
+      onClose: () => this.focusSidebar(),
+    });
+  }
+
+  private toggleSelectedPin(): void {
+    const row = this.selectedSidebarRow();
+    const sessionId = row?.kind === "session" ? row.id : this.activeSessionId;
+    const session = this.sessions.find((item) => item.id === sessionId);
+    if (!session) return;
+    try {
+      this.ctx.library.setSessionPinned(session.id, !session.pinned);
+      this.refreshSessionsFromLibrary(this.activeSessionId);
+      this.updateChrome();
+      this.notify(session.pinned ? "Unpinned the chat." : "Pinned the chat to the top.", "success", 2000);
+    } catch (err) {
+      this.notify(errorMessage(err), "error");
+    }
+  }
+
+  private promptRenameSelected(): void {
+    const row = this.selectedSidebarRow();
+    if (row?.kind === "folder") {
+      const folder = this.libraryFolder(row.id);
+      if (!folder) return;
+      this.openInputModal({
+        title: "Rename folder",
+        label: "Folder name:",
+        initialValue: folder.name,
+        help: "Enter save · Esc cancel",
+        validate: (value) => (value.trim() ? null : "Folder name cannot be empty."),
+        onSubmit: (value) => {
+          try {
+            this.ctx.library.renameFolder(folder.id, value.trim());
+            this.folders = this.ctx.library.listFolders();
+            this.refreshSessionsFromLibrary(this.activeSessionId);
+            this.notify("Folder renamed.", "success", 2000);
+          } catch (err) {
+            this.notify(errorMessage(err), "error");
+          }
+        },
+        onCancel: () => this.focusSidebar(),
+      });
+      return;
+    }
+    if (row?.kind === "session") {
+      this.promptRenameSession(row.id);
+      return;
+    }
+    this.promptRenameSession(this.activeSessionId);
+  }
+
+  private promptDeleteSelected(): void {
+    const row = this.selectedSidebarRow();
+    if (row?.kind === "folder") {
+      const folder = this.libraryFolder(row.id);
+      if (!folder) return;
+      const count = this.sessions.filter((session) => session.folderId === folder.id).length;
+      this.openConfirmModal({
+        title: "Delete folder",
+        message: `Delete the folder “${folder.name}”${count > 0 ? `? Its ${count} chat${count === 1 ? "" : "s"} will be moved out, not deleted` : ""}.`,
+        confirmLabel: "Delete",
+        danger: true,
+        onConfirm: () => {
+          try {
+            this.ctx.library.deleteFolder(folder.id);
+            this.folders = this.ctx.library.listFolders();
+            this.refreshSessionsFromLibrary(this.activeSessionId);
+            this.notify("Folder deleted.", "success", 2000);
+          } catch (err) {
+            this.notify(errorMessage(err), "error");
+          }
+        },
+        onCancel: () => this.focusSidebar(),
+      });
+      return;
+    }
+    if (row?.kind === "session") {
+      this.promptDeleteSession(row.id);
+      return;
+    }
+    this.promptDeleteSession(this.activeSessionId);
   }
 
   private renderModelsDrawer(inner: number): void {
@@ -1710,10 +2062,31 @@ export class TuiApp {
         void this.actionNewSession();
       } else if (plain && name === "r") {
         key.preventDefault();
-        this.promptRenameSession();
+        this.promptRenameSelected();
       } else if (plain && name === "d") {
         key.preventDefault();
-        this.promptDeleteSession();
+        this.promptDeleteSelected();
+      } else if (plain && name === "f") {
+        key.preventDefault();
+        this.promptCreateFolder();
+      } else if (plain && name === "m") {
+        key.preventDefault();
+        this.promptMoveSession();
+      } else if (plain && name === "p") {
+        key.preventDefault();
+        this.toggleSelectedPin();
+      } else if (plain && name === "s") {
+        key.preventDefault();
+        this.cycleSortMode();
+      } else if (plain && name === "/") {
+        key.preventDefault();
+        this.openSearchModal();
+      } else if (plain && (name === "[" || name === "-")) {
+        key.preventDefault();
+        this.resizeSidebar(-4);
+      } else if (plain && (name === "]" || name === "=" || name === "+")) {
+        key.preventDefault();
+        this.resizeSidebar(4);
       }
       return;
     }
@@ -1794,9 +2167,9 @@ export class TuiApp {
   }
 
   private moveSessionSelection(delta: number): void {
-    if (this.sessions.length === 0) return;
-    this.sessionIndex = clamp(this.sessionIndex + delta, 0, this.sessions.length - 1);
-    this.renderDrawer();
+    if (this.sidebarRows.length === 0) return;
+    this.sessionIndex = clamp(this.sessionIndex + delta, 0, this.sidebarRows.length - 1);
+    this.renderSidebar();
   }
 
   private moveModelSelection(delta: number): void {
@@ -1806,9 +2179,16 @@ export class TuiApp {
   }
 
   private openSelectedSession(): void {
-    const session = this.sessions[this.sessionIndex];
-    if (!session) return;
-    this.switchSession(session.id);
+    const row = this.selectedSidebarRow();
+    if (!row) return;
+    if (row.kind === "folder") {
+      const folder = this.libraryFolder(row.id);
+      if (folder) this.ctx.library.setFolderCollapsed(folder.id, !folder.collapsed);
+      this.refreshSessionsFromLibrary(this.activeSessionId);
+      this.updateFocus();
+      return;
+    }
+    this.switchSession(row.id);
   }
 
   private openSelectedModel(): void {
@@ -1836,8 +2216,11 @@ export class TuiApp {
       "  /server status | /server start | /server stop",
       "",
       "NAVIGATION",
-      "  Tab / Shift+Tab    Cycle focus: input → chats → models (opens the right drawer)",
+      "  Tab / Shift+Tab    Cycle focus: input → transcript → chat sidebar → models",
       "  Header buttons     + new, chats, models, settings, menu (mouse clickable)",
+      "  Left sidebar       Click a chat to open it, a folder to collapse it, the header to re-sort",
+      "                     Buttons: new, find, dir, move, pin, ren, del · keys: n / f m p r d s /",
+      "  Right panel        Tab to models or system; the folder list lives on the left now",
       "  Right-click a message  Copy, edit, branch, regenerate or delete it",
       "  ↑ / ↓ or j / k     Move in the open drawer list",
       "  PgUp / PgDn        Scroll the transcript · mouse wheel scrolls chats and system too",
@@ -1846,8 +2229,9 @@ export class TuiApp {
         return `  ${binding.padEnd(16)} ${action.description}`;
       }),
       "",
-      "CHATS DRAWER",
-      "  Enter open · r rename · d delete · n new",
+      "CHAT SIDEBAR",
+      "  Enter open a chat or fold a folder · n new · r rename · d delete · f new folder",
+      "  m move to a folder · p pin · s sort · / search · [ ] resize · Ctrl+B hide the sidebar",
       "",
       "MODELS DRAWER",
       `  Click or Enter use the highlighted model for this session · ${this.shortcutLabel("modelManager")} manage models`,
@@ -1946,11 +2330,15 @@ export class TuiApp {
       const created = createSessionWithDefaults(this.ctx.library, this.ctx.config);
       this.sessions = [created];
     }
+    this.folders = this.ctx.library.listFolders();
     let idx = this.sessions.findIndex((s) => s.id === target);
     if (idx < 0) idx = 0;
     this.activeSessionId = this.sessions[idx]!.id;
-    this.sessionIndex = idx;
+    this.sidebarRows = this.buildSidebarRows();
+    const rowIndex = this.sidebarRows.findIndex((row) => row.kind === "session" && row.id === this.activeSessionId);
+    this.sessionIndex = rowIndex >= 0 ? rowIndex : 0;
     this.syncModelIndexToSession();
+    this.renderSidebar();
   }
 
   private async actionNewSession(): Promise<void> {
@@ -1998,8 +2386,10 @@ export class TuiApp {
     this.updateFocus();
   }
 
-  private promptRenameSession(): void {
-    const session = this.sessions[this.sessionIndex];
+  private promptRenameSession(sessionId?: string): void {
+    const session = sessionId
+      ? this.sessions.find((item) => item.id === sessionId)
+      : this.sessions.find((item) => item.id === this.activeSessionId);
     if (!session) return;
     this.openInputModal({
       title: "Rename session",
@@ -2213,6 +2603,68 @@ export class TuiApp {
       { name: "delete", args: "[session]", aliases: ["rm"], description: "Delete a session after confirmation", run: (args) => this.promptDeleteSession(args ? this.resolveSessionId(args) : this.activeSessionId) },
       { name: "export", args: "[path]", description: "Export the current session as Markdown", run: (args) => args ? this.exportSessionTo(this.unquoteSlashArg(args)) : this.openExportModal() },
       { name: "copy", aliases: ["yank"], description: "Copy the last assistant answer to clipboard", run: () => this.actionCopyLast() },
+      { name: "palette", aliases: ["actions"], description: "Open the command palette", run: () => this.openCommandPalette() },
+      { name: "message", aliases: ["msg"], description: "Copy, edit, delete or branch a message", run: () => this.actionMessageActions() },
+      {
+        name: "thinking", args: "[n]", description: "Expand or collapse a message's reasoning",
+        run: (args) => {
+          const index = args ? Number(args.trim()) - 1 : this.messages.length - 1;
+          const message = this.messages[index];
+          if (!message) throw new Error(`No message at position ${index + 1}.`);
+          if (!message.reasoning.trim()) throw new Error("That message has no reasoning to show.");
+          this.toggleThinking(message.id);
+        },
+      },
+      {
+        name: "branch", args: "[n]", description: "Branch the chat from a message",
+        run: (args) => {
+          const index = args ? Number(args.trim()) - 1 : this.messages.length - 1;
+          const message = this.messages[index];
+          if (!message) throw new Error(`No message at position ${index + 1}.`);
+          this.branchFromMessage(message);
+        },
+      },
+      {
+        name: "sort", args: "[updated|created|title]", description: "Sort the chat sidebar",
+        run: (args) => {
+          const value = args.trim().toLowerCase() as SessionSort;
+          if (!value) return this.cycleSortMode();
+          if (!["updated", "created", "title"].includes(value)) throw new Error("Sort must be updated, created or title.");
+          const config = structuredClone(this.ctx.config);
+          config.tui.sortMode = value;
+          this.savePreferences(config, "Chat sort order");
+          this.renderSidebar();
+        },
+      },
+      {
+        name: "folder", args: "[name]", description: "Create a chat folder",
+        run: (args) => {
+          if (!args) return this.promptCreateFolder();
+          const folder = this.ctx.library.createFolder(this.unquoteSlashArg(args));
+          this.folders = this.ctx.library.listFolders();
+          this.refreshSessionsFromLibrary(this.activeSessionId);
+          this.notify(`Created folder “${folder.name}”.`, "success", 2500);
+        },
+      },
+      {
+        name: "move", args: "[folder]", description: "Move a chat to a folder (empty name moves it out)",
+        run: (args) => {
+          if (!args) return this.promptMoveSession();
+          const row = this.selectedSidebarRow();
+          const sessionId = row?.kind === "session" ? row.id : this.activeSessionId;
+          const name = this.unquoteSlashArg(args);
+          const folder = name === "--none" ? null : this.ctx.library.getFolder(name);
+          if (name !== "--none" && !folder) throw new Error(`Folder not found: ${name}`);
+          this.ctx.library.moveSession(sessionId, folder?.id ?? null);
+          this.refreshSessionsFromLibrary(this.activeSessionId);
+          this.updateChrome();
+          this.notify(folder ? `Moved the chat to “${folder.name}”.` : "Moved the chat out of its folder.", "success", 2500);
+        },
+      },
+      { name: "pin", description: "Pin or unpin the selected chat", run: () => this.toggleSelectedPin() },
+      {
+        name: "skills", description: "Enable local skills for this session", run: () => this.openSkillsModal(),
+      },
       { name: "mcp", args: "[list]", description: "Open MCP server controls for this session", run: () => this.openMcpModal() },
       { name: "refresh", aliases: ["reload"], description: "Refresh models and connection status", run: () => void this.refreshModels({ announce: true }) },
       {
@@ -2963,11 +3415,37 @@ export class TuiApp {
         { id: "monitorPanel", label: "System monitor panel", hint: tui.monitorPanel ? "on" : "off" },
         { id: "showReasoning", label: "Show reasoning", hint: tui.showReasoning ? "on" : "off" },
         { id: "showToolCalls", label: "Show tool calls", hint: tui.showToolCalls ? "on" : "off" },
+        { id: "thinkingCollapsed", label: "Collapse finished reasoning", hint: tui.thinkingCollapsed ? "on" : "off" },
+        { id: "animations", label: "Animations", hint: tui.animations ? "on" : "off" },
+        { id: "showModelLine", label: "Model line under the input", hint: tui.showModelLine ? "on" : "off" },
+        { id: "leftWidth", label: "Chat sidebar width", hint: `${tui.leftWidth} columns` },
         { id: "sidebarWidth", label: "Drawer width", hint: String(tui.sidebarWidth) },
       ],
       maxVisible: 8,
       help: "Click or Enter to change · Esc back",
       onSelect: (item) => {
+        if (item.id === "leftWidth") {
+          this.openInputModal({
+            title: "Chat sidebar width",
+            label: "Choose a width between 20 and 48 columns.",
+            initialValue: String(this.ctx.config.tui.leftWidth),
+            help: "Enter save · Esc cancel",
+            validate: (value) => {
+              const width = Number(value.trim());
+              return Number.isInteger(width) && width >= 20 && width <= 48 ? null : "Enter a whole number from 20 to 48.";
+            },
+            onSubmit: (value) => {
+              const next = structuredClone(this.ctx.config);
+              next.tui.leftWidth = Number(value.trim());
+              this.savePreferences(next, "Chat sidebar width");
+              this.applyResponsiveLayout();
+              this.updateFocus();
+              this.openInterfaceSettings();
+            },
+            onCancel: () => this.openInterfaceSettings(),
+          });
+          return;
+        }
         if (item.id === "sidebarWidth") {
           this.openInputModal({
             title: "Drawer width",
@@ -2991,14 +3469,17 @@ export class TuiApp {
           return;
         }
         const next = structuredClone(this.ctx.config);
-        const field = item.id as "mouse" | "monitorPanel" | "showReasoning" | "showToolCalls";
+        const field = item.id as "mouse" | "monitorPanel" | "showReasoning" | "showToolCalls" | "thinkingCollapsed" | "animations" | "showModelLine";
         next.tui[field] = !next.tui[field];
         this.savePreferences(next, item.label, field === "mouse");
         if (field === "monitorPanel") {
           this.applyResponsiveLayout();
           this.renderMonitor();
-        } else if (field === "showReasoning" || field === "showToolCalls") {
+        } else if (field === "showReasoning" || field === "showToolCalls" || field === "thinkingCollapsed") {
+          this.thinkingState.clear();
           this.rebuildTranscript(true);
+        } else if (field === "showModelLine") {
+          this.renderModelLine();
         }
         this.openInterfaceSettings();
       },
@@ -3042,7 +3523,10 @@ export class TuiApp {
       { id: "copy-last", label: "Copy last answer", description: "Copy the last assistant message", group: "Chat", binding: "copyLast", run: () => this.actionCopyLast() },
       { id: "message-actions", label: "Message actions", description: "Copy, edit, delete, branch or regenerate a message", group: "Chat", binding: "messageActions", run: () => this.actionMessageActions() },
       { id: "copy-selection", label: "Copy selection", description: "Copy text selected with the mouse", group: "Chat", binding: "copySelection", run: () => this.actionCopySelection() },
-      { id: "sessions", label: "Chat sessions", description: "Browse and open saved chats", group: "Chat", binding: "toggleSidebar", run: () => this.openSessionPicker() },
+      { id: "sessions", label: "Toggle chat sidebar", description: "Show or hide the chat list", group: "Chat", binding: "toggleSidebar", run: () => this.toggleSidebar() },
+      { id: "toggle-right", label: "Toggle right panel", description: "Show or hide the models and system panel", group: "Chat", binding: "toggleRight", run: () => this.toggleRightPanel() },
+      { id: "sidebar-narrow", label: "Narrow chat sidebar", description: "Make the chat list a bit narrower", group: "Chat", run: () => this.resizeSidebar(-4) },
+      { id: "sidebar-wider", label: "Widen chat sidebar", description: "Make the chat list a bit wider", group: "Chat", run: () => this.resizeSidebar(4) },
       { id: "search", label: "Search sessions", description: "Search titles and message text", group: "Chat", binding: "search", run: () => this.openSearchModal() },
       { id: "export", label: "Export chat", description: "Save this chat as Markdown", group: "Chat", binding: "export", run: () => this.openExportModal() },
       { id: "model-picker", label: "Choose model", description: "Pick the model for this session", group: "Models", binding: "modelPicker", run: () => this.openModelPicker() },
@@ -3051,6 +3535,7 @@ export class TuiApp {
       { id: "presets", label: "Presets", description: "Apply or manage saved presets", group: "Settings", binding: "presets", run: () => this.openPresetsModal() },
       { id: "params", label: "Chat parameters", description: "Generation settings and system prompt", group: "Settings", binding: "params", run: () => this.openParamsModal() },
       { id: "mcp", label: "MCP servers", description: "Choose tools for this session", group: "Settings", binding: "mcp", run: () => this.openMcpModal() },
+      { id: "skills", label: "Skills", description: "Local instructions attached to this session", group: "Settings", run: () => this.openSkillsModal() },
       { id: "settings", label: "Settings", description: "Appearance, interface and shortcuts", group: "Settings", binding: "settings", run: () => this.openSettingsModal() },
       { id: "help", label: "Help", description: "Show shortcuts and commands", group: "General", binding: "help", run: () => this.openHelpModal() },
     ];
@@ -3084,6 +3569,41 @@ export class TuiApp {
       help: "Enter run · Esc close",
       onSelect: (item) => this.runAction(item.id),
     });
+  }
+
+  private toggleSidebar(): void {
+    const config = structuredClone(this.ctx.config);
+    config.tui.leftCollapsed = !config.tui.leftCollapsed;
+    this.ctx.config = config;
+    if (config.tui.leftCollapsed && this.focus === "sessions") this.focus = "input";
+    try {
+      writeConfigFile(this.ctx.paths, config);
+    } catch (err) {
+      this.notify(errorMessage(err), "error");
+    }
+    this.updateFocus();
+    this.notify(config.tui.leftCollapsed ? "Chat sidebar hidden." : "Chat sidebar shown.", "info", 2000);
+  }
+
+  private resizeSidebar(delta: number): void {
+    const config = structuredClone(this.ctx.config);
+    const next = clamp(config.tui.leftWidth + delta, 20, 48);
+    if (next === config.tui.leftWidth) {
+      this.notify(`Chat sidebar is already ${delta > 0 ? "at its widest" : "at its narrowest"} (${next} columns).`, "info", 2500);
+      return;
+    }
+    config.tui.leftWidth = next;
+    this.savePreferences(config, "Chat sidebar width");
+    this.applyResponsiveLayout();
+    this.notify(`Chat sidebar is now ${next} columns wide.`, "info", 2000);
+  }
+
+  private toggleRightPanel(): void {
+    if (this.drawerOpen) {
+      this.focusInput();
+      return;
+    }
+    this.openDrawer(this.drawerTab);
   }
 
   private actionMessageActions(): void {
@@ -3998,6 +4518,120 @@ export class TuiApp {
     } finally {
       this.downloadBusy = false;
     }
+  }
+
+  private openSkillsModal(selectedIndex = 0): void {
+    const session = this.activeSession;
+    const skills = this.ctx.library.listSkills();
+    const items: ModalItem[] = skills.map((skill) => {
+      const enabled = session.skillIds.includes(skill.id);
+      return {
+        id: skill.id,
+        label: `${enabled ? "●" : "○"} ${skill.name}`,
+        hint: skill.description || clipLine(skill.body, 60),
+      };
+    });
+    this.openListModal({
+      title: "Skills",
+      subtitle: "Local markdown instructions added to the system prompt for this session",
+      items,
+      selectedIndex: Math.min(selectedIndex, Math.max(0, items.length - 1)),
+      maxVisible: 10,
+      emptyText: "No skills yet. Press n to write one.",
+      help: "Enter toggle · n new · e edit · d delete · Esc close",
+      onSelect: (item) => { this.toggleSkill(item.id); this.openSkillsModal(skills.findIndex((skill) => skill.id === item.id)); },
+      onKey: (key, item) => {
+        if (key.name === "n") this.promptSkill("name", {});
+        else if (key.name === "e" && item) this.promptSkill("name", this.ctx.library.getSkill(item.id) ?? {});
+        else if (key.name === "d" && item) this.promptDeleteSkill(item.id);
+      },
+      onClose: () => this.focusInput(),
+    });
+  }
+
+  private toggleSkill(skillId: string): void {
+    const session = this.activeSession;
+    const next = session.skillIds.includes(skillId) ? session.skillIds.filter((id) => id !== skillId) : [...session.skillIds, skillId];
+    try {
+      const updated = this.ctx.library.setSessionSkills(session.id, next);
+      const idx = this.sessions.findIndex((item) => item.id === updated.id);
+      if (idx >= 0) this.sessions[idx] = updated;
+      this.notify(next.includes(skillId) ? "Skill enabled for this session." : "Skill disabled.", "success", 2000);
+      this.updateChrome();
+    } catch (err) {
+      this.notify(errorMessage(err), "error");
+    }
+  }
+
+  private promptSkill(stage: "name" | "description" | "body", draft: { id?: string; name?: string; description?: string; body?: string }): void {
+    const back = () => this.openSkillsModal();
+    if (stage === "name") {
+      this.openInputModal({
+        title: draft.id ? "Edit skill" : "New skill",
+        label: "Skill name:",
+        initialValue: draft.name ?? "",
+        placeholder: "e.g. concise reviewer",
+        help: "Enter continue · Esc cancel",
+        validate: (value) => {
+          const name = value.trim();
+          if (!name) return "Skill name cannot be empty.";
+          const existing = this.ctx.library.getSkill(name);
+          if (existing && existing.id !== draft.id) return `A skill named “${name}” already exists.`;
+          return null;
+        },
+        onSubmit: (value) => this.promptSkill("description", { ...draft, name: value.trim() }),
+        onCancel: back,
+      });
+      return;
+    }
+    if (stage === "description") {
+      this.openInputModal({
+        title: `Skill ${draft.name}`,
+        label: "Short description (optional):",
+        initialValue: draft.description ?? "",
+        placeholder: "one line shown in the panel",
+        help: "Enter continue · Esc cancel",
+        onSubmit: (value) => this.promptSkill("body", { ...draft, description: value.trim() }),
+        onCancel: back,
+      });
+      return;
+    }
+    this.openInputModal({
+      title: `Skill ${draft.name}`,
+      label: "Instructions in Markdown. They are added to the system prompt when enabled.",
+      initialValue: draft.body ?? "",
+      placeholder: "Always answer with a short summary first…",
+      help: "Enter save · Esc cancel",
+      validate: (value) => (value.trim() ? null : "Skill body cannot be empty."),
+      onSubmit: (value) => {
+        try {
+          const skill = this.ctx.library.saveSkill({ id: draft.id, name: draft.name ?? "", description: draft.description, body: value });
+          this.notify(`Saved skill “${skill.name}”.`, "success", 3000);
+          this.openSkillsModal();
+        } catch (err) {
+          this.notify(errorMessage(err), "error");
+        }
+      },
+      onCancel: back,
+    });
+  }
+
+  private promptDeleteSkill(skillId: string): void {
+    const skill = this.ctx.library.getSkill(skillId);
+    if (!skill) return;
+    this.openConfirmModal({
+      title: "Delete skill",
+      message: `Delete the skill “${skill.name}”? It will be disabled in every chat.`,
+      confirmLabel: "Delete",
+      danger: true,
+      onConfirm: () => {
+        this.ctx.library.deleteSkill(skill.id);
+        this.refreshSessionsFromLibrary(this.activeSessionId);
+        this.notify(`Deleted skill “${skill.name}”.`, "success", 2500);
+        this.openSkillsModal();
+      },
+      onCancel: () => this.openSkillsModal(),
+    });
   }
 
   private mcpRows(): { items: ModalItem[]; rows: McpRow[] } {

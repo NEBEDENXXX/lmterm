@@ -216,7 +216,7 @@ test("TUI F1 opens help and Escape closes it; F2 lists models", async () => {
   }
 });
 
-test("TUI uses mouse buttons and drawer rows to switch and delete sessions", async () => {
+test("TUI uses the mouse and the sidebar to switch and delete sessions", async () => {
   const h = await openTui(110, 32, modelsRoute());
   try {
     await waitFrame(h.setup, (f) => f.includes("chats") && f.includes("settings"));
@@ -227,15 +227,12 @@ test("TUI uses mouse buttons and drawer rows to switch and delete sessions", asy
     h.setup.mockInput.pressEnter();
     await waitFor(() => h.ctx.library.listSessions(10).length === 2);
 
-    let frame = await waitFrame(h.setup, (f) => f.includes("chats") && f.includes("settings"));
-    const toolbarLine = frame.split("\n").findIndex((line) => line.includes("chats") && line.includes("models"));
-    const chatsX = frame.split("\n")[toolbarLine]!.indexOf("chats") + 1;
-    await h.setup.mockMouse.click(chatsX, toolbarLine);
-
-    frame = await waitFrame(h.setup, (f) => f.includes("chats") && f.includes("rename") && f.includes("First"));
+    let frame = await waitFrame(h.setup, (f) => f.includes("chats") && f.includes("settings") && f.includes("First"));
     const sessionLine = frame.split("\n").findIndex((line) => line.includes("First"));
+    assert.ok(sessionLine >= 0);
     const sessionX = frame.split("\n")[sessionLine]!.indexOf("First") + 1;
-    await h.setup.mockMouse.click(sessionX, sessionLine);
+    await h.setup.flush();
+    await h.setup.mockMouse.click(sessionX, sessionLine, undefined, { delayMs: 30 });
     frame = await waitFrame(h.setup, (f) => f.split("\n")[0]?.includes("First") === true);
 
     await h.setup.mockInput.typeText("/delete");
@@ -246,6 +243,51 @@ test("TUI uses mouse buttons and drawer rows to switch and delete sessions", asy
     const deleteX = frame.split("\n")[confirmationRow]!.lastIndexOf("Delete") + 1;
     await h.setup.mockMouse.click(deleteX, confirmationRow);
     await waitFor(() => !h.ctx.library.listSessions(10).some((session) => session.title === "First"));
+  } finally {
+    await h.close();
+  }
+});
+
+test("TUI hides, shows and resizes the chat sidebar with keys and clicks", async () => {
+  const h = await openTui(110, 34, modelsRoute());
+  try {
+    await waitFrame(h.setup, (f) => f.includes("chats · updated") && f.includes("New chat"));
+    h.setup.mockInput.pressKey("b", { ctrl: true });
+    let frame = await waitFrame(h.setup, (f) => f.includes("»") && !f.includes("chats · updated"));
+    assert.equal(h.ctx.config.tui.leftCollapsed, true);
+
+    const expandLine = frame.split("\n").findIndex((line) => line.includes("»"));
+    assert.ok(expandLine >= 0);
+    const expandX = frame.split("\n")[expandLine]!.indexOf("»") + 1;
+    await h.setup.flush();
+    await h.setup.mockMouse.click(expandX, expandLine, undefined, { delayMs: 30 });
+    frame = await waitFrame(h.setup, (f) => f.includes("chats · updated"));
+    assert.equal(h.ctx.config.tui.leftCollapsed, false);
+
+    const before = h.ctx.config.tui.leftWidth;
+    h.setup.mockInput.pressKey("]");
+    await waitFor(() => h.ctx.config.tui.leftWidth === before + 4);
+    h.setup.mockInput.pressKey("[");
+    await waitFor(() => h.ctx.config.tui.leftWidth === before);
+
+    h.setup.mockInput.pressEscape();
+    await h.setup.flush();
+    await h.setup.mockInput.typeText("/folder Work");
+    h.setup.mockInput.pressEnter();
+    frame = await waitFrame(h.setup, (f) => /[▾▸] Work/.test(f));
+    assert.equal(h.ctx.library.listFolders()[0]!.name, "Work");
+
+    await h.setup.mockInput.typeText("/move Work");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.library.listSessions(10)[0]!.folderId !== null);
+    frame = await waitFrame(h.setup, (f) => f.includes("▾ Work"));
+    const folderLine = frame.split("\n").findIndex((line) => line.includes("▾ Work"));
+    assert.ok(folderLine >= 0);
+
+    await h.setup.mockInput.typeText("/sort title");
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("chats · title"));
+    assert.equal(h.ctx.config.tui.sortMode, "title");
   } finally {
     await h.close();
   }
