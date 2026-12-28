@@ -139,6 +139,10 @@ test("TUI assigns a model from the sidebar and sends a message with Enter", asyn
     assert.match(first, /Thinking about the greeting/);
     assert.match(first, /test\/chat-model/);
 
+    await waitFor(() => {
+      const current = h.ctx.library.listSessions(10);
+      return current.length === 1 && h.ctx.library.listMessages(current[0]!.id).length === 2 && !h.ctx.chat.isGenerating;
+    });
     const sessions = h.ctx.library.listSessions(10);
     assert.equal(sessions.length, 1);
     assert.equal(sessions[0]!.title, "Hello TUI");
@@ -151,6 +155,7 @@ test("TUI assigns a model from the sidebar and sends a message with Enter", asyn
     h.setup.mockInput.typeText("Again");
     h.setup.mockInput.pressEnter();
     await waitFrame(h.setup, (f) => f.includes("Second reply to Again"));
+    await waitFor(() => h.ctx.library.listMessages(sessions[0]!.id).length === 4 && !h.ctx.chat.isGenerating);
 
     const after = h.ctx.library.listMessages(sessions[0]!.id);
     assert.equal(after.length, 4);
