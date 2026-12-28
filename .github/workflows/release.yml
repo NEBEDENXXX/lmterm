@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag to publish (for example v0.1.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: windows-latest
+            platform: windows
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee test-output.log
+
+      - name: Pack release build
+        shell: bash
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          OUT="release-artifacts/lmterm-${VERSION}-${{ matrix.platform }}"
+          mkdir -p "$OUT"
+          npm pack --pack-destination "$OUT"
+          mv "$OUT"/lmterm-"${VERSION}".tgz "$OUT"/lmterm-"${VERSION}"-${{ matrix.platform }}.tgz
+          cp LICENSE NOTICE "$OUT"/
+
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-test-output-${{ matrix.platform }}
+          path: test-output.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload release build
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lmterm-release-${{ matrix.platform }}
+          path: release-artifacts/lmterm-*/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Report failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "::group::Last 200 lines of test output"
+          if [ -f test-output.log ]; then tail -n 200 test-output.log; else echo "test-output.log was not produced"; fi
+          echo "::endgroup::"
+          echo "::error title=Release build failed (${{ matrix.platform }})::Review the failed step and the release-test-output-${{ matrix.platform }} artifact."
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### LM Terminal release build — ${{ matrix.platform }}"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Result | ${{ job.status }} |"
+            echo "| Node.js | $(node --version 2>/dev/null || echo unknown) |"
+            echo "| Artifact | lmterm-release-${{ matrix.platform }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.version || github.ref_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download all platform builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: lmterm-release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify tag matches package version and build checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "v$PKG_VERSION" ]; then
+            echo "::error title=Version mismatch::Release tag '$TAG' does not match package.json version 'v$PKG_VERSION'."
+            exit 1
+          fi
+          cd release-assets
+          ls -la
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "LM Terminal $TAG" --generate-notes
+          fi

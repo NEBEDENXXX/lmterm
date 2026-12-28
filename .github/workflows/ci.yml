@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 26
+        uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee test-output.log
+
+      - name: Pack distributable
+        if: success()
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          npm pack --pack-destination artifacts
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-output-${{ matrix.os }}
+          path: test-output.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload package
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: lmterm-package-${{ matrix.os }}
+          path: artifacts/*.tgz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Report failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "::group::Last 200 lines of test output"
+          if [ -f test-output.log ]; then tail -n 200 test-output.log; else echo "test-output.log was not produced"; fi
+          echo "::endgroup::"
+          echo "::error title=CI failed on ${{ matrix.os }}::Review the failed step and job log, then download the test-output-${{ matrix.os }} artifact for the full test log."
+
+      - name: Write job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### LM Terminal CI — ${{ matrix.os }}"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Result | ${{ job.status }} |"
+            echo "| Node.js | $(node --version 2>/dev/null || echo unknown) |"
+            echo "| Test log artifact | test-output-${{ matrix.os }} |"
+            echo "| Package artifact | lmterm-package-${{ matrix.os }} (on success) |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,25 @@
+LM Terminal (lmterm)
+Copyright (c) 2026 NEBEDENXXX
+Licensed under the MIT License; see LICENSE.
+
+LM Terminal is an independent terminal client and CLI for LM Studio and
+llmster. It is not affiliated with, sponsored by, or endorsed by Element Labs,
+Inc. "LM Studio", "llmster" and related marks are the property of their
+respective owners. LM Studio's Native REST API v1 and the optional `lms`
+command-line tool are used as public interfaces only.
+
+This project was implemented from scratch. Its runtime dependencies are
+distributed under their own licenses:
+
+- @opentui/core — MIT License, Copyright (c) OpenTUI contributors
+  https://github.com/anomalyco/opentui
+- commander — MIT License, Copyright (c) TJ Holowaychuk
+  https://github.com/tj/commander.js
+- string-width — MIT License, Copyright (c) Sindre Sorhus
+  https://github.com/sindresorhus/string-width
+- zod — MIT License, Copyright (c) Colin McDonnell
+  https://github.com/colinhacks/zod
+
+Development-only dependencies (TypeScript, @types/node) are likewise MIT
+licensed. Full license texts are available in each package's distribution
+under `node_modules/<package>/LICENSE`.

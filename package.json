@@ -1,0 +1,40 @@
+{
+  "name": "lmterm",
+  "version": "0.1.0",
+  "description": "LM Terminal — a terminal client and CLI for LM Studio",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "lmterm": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "docs",
+    "scripts"
+  ],
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/postbuild.mjs",
+    "dev": "tsc -p tsconfig.json && node --experimental-ffi --disable-warning=ExperimentalWarning dist/cli.js",
+    "start": "node --experimental-ffi --disable-warning=ExperimentalWarning dist/cli.js",
+    "pretest": "npm run build",
+    "test": "node --experimental-ffi --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@opentui/core": "^0.9.19",
+    "commander": "^14.0.3",
+    "string-width": "^7.2.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "^5.9.3"
+  }
+}
