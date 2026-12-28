@@ -6,7 +6,7 @@ A terminal-first client and CLI for [LM Studio](https://lmstudio.ai) and llmster
 
 ## Features
 
-- **TUI** (`lmterm`): sessions and models sidebars, Markdown transcript with code highlighting, streaming reasoning, tool call summaries and an input/status/parameter bar. Responsive down to 80×24, with a graphite/white/red theme and mouse support.
+- **TUI** (`lmterm`): chat sidebar, right panel with six tabs (models, prompt, presets, MCP, skills, system), Markdown transcript with code highlighting, streaming reasoning, tool call summaries, attachments and an input/status/model bar. The layout adapts to narrow and short terminals (verified in tests down to 38×12), with built-in rosewood and graphite themes, custom themes and mouse support.
 - **Stateful chat**: uses LM Studio's Native REST API v1 (`/api/v1/chat` with `store: true` and `previous_response_id`). When a stored chain is unavailable, it falls back to the full transcript through `/v1/chat/completions` and marks the turn as a fallback.
 - **Models**: list, inspect, load with supported options, unload, download and track jobs. GPU offload ratio is applied through the official `lms` CLI because the REST API has no offload field.
 - **Sessions, history and presets**: SQLite-backed history, search, Markdown export, rename, delete with confirmation, and reusable presets that can be applied to sessions or exported/imported as JSON.
@@ -16,9 +16,10 @@ A terminal-first client and CLI for [LM Studio](https://lmstudio.ai) and llmster
 
 ## Requirements
 
-- Node.js 26 or newer (uses built-in `fetch`, `node:sqlite` and `node:test`).
+- Node.js 26 or newer (uses built-in `fetch`, `node:sqlite`, `node:test` and experimental FFI for OpenTUI).
 - LM Studio 0.4.0+ with the Local Server enabled and the Native REST API v1 reachable at `http://localhost:1234` (configurable).
-- Optional: the official `lms` CLI (normally `~/.lmstudio/bin/lms`) for `server start/stop`, `models load --gpu`, and live log streaming via `lmterm logs --source`.
+- A modern terminal: on Linux any UTF-8 terminal with mouse support (kitty, alacritty, GNOME Terminal, Konsole, foot, tmux); on Windows use Windows Terminal (recommended) or PowerShell 7 in Windows Terminal for colors, mouse, resize events and wide characters.
+- Optional: the official `lms` CLI (normally `~/.lmstudio/bin/lms`, on Windows `%USERPROFILE%\.lmstudio\bin\lms.exe`) for `server start/stop`, `models load --gpu`, and live log streaming via `lmterm logs --source`.
 
 ## Install
 
@@ -32,6 +33,17 @@ lmterm --version
 ```
 
 This creates a user-local `lmterm` command in `~/.local/bin` without requiring `sudo`. Ensure `~/.local/bin` is on `PATH` (the current user's `.bashrc` already adds it; open a new terminal afterward if needed). The `lmterm` executable is `dist/cli.js`.
+
+On Windows (PowerShell or Windows Terminal, Node.js 26 x64):
+
+```powershell
+npm ci
+npm run build
+npm link
+lmterm --version
+```
+
+`npm link` creates the `lmterm.cmd` shim in npm's global prefix (usually `%APPDATA%\npm`); make sure that directory is on `PATH`. Run the TUI inside Windows Terminal so ANSI colors, the alternate screen, mouse events and resize work correctly. The default `lms` lookup also appends `.exe`; if the CLI lives elsewhere, set `lmsBinary` in the config or `LMTERM_LMS_BIN`.
 
 ## Quick start
 
@@ -76,38 +88,42 @@ All commands accept the global options `--endpoint <url>`, `--json`, `--no-color
 
 ## TUI
 
-Run `lmterm` in an interactive terminal. The TUI re-executes itself with `--experimental-ffi` when needed for OpenTUI. Layout adapts to the terminal size: the monitor panel appears from 110 columns, the sidebar stays usable down to 80×24 (narrower width hides it), and the transcript reflows with the remaining space.
+Run `lmterm` in an interactive terminal. The TUI re-executes itself with `--experimental-ffi` when needed for OpenTUI. The layout is adaptive: the header hides buttons by priority (`menu`, `+ new`, `models`, `chats`, `settings`), the chat sidebar footer collapses from words to icons to just `+ ‹ ›`, the right panel width is clamped to the terminal, attachment chips collapse into `+N`, and modal lists fit the available height. Session titles, status lines and tab labels truncate instead of wrapping, so the interface stays usable in small windows (covered by tests at 90×28, 52×16 and 38×12).
 
 ### Shortcuts
 
+Only three global shortcuts exist; everything else is a slash command, the header `menu` button, or a panel/slash-palette key.
+
 | Key | Action |
 | --- | --- |
-| `Enter` | Send the message (in the input). |
+| `Enter` | Send the message (in the input), open the selected chat/model, or activate the selected panel row. |
 | `Shift+Enter` | Insert a newline in the input. |
-| `Tab` / `Shift+Tab` | Cycle focus: input → sessions → models. |
-| `↑` / `↓` or `j` / `k` | Move in the focused sidebar or list. |
-| `PgUp` / `PgDn` | Scroll the transcript. |
-| `Ctrl+N` | Start a new session. |
-| `Ctrl+P` | Open the model picker. |
-| `Ctrl+F` | Search sessions by title and message text. |
-| `Ctrl+R` | Refresh models and connection status. |
-| `Ctrl+E` | Edit the last user message (branching replaces later messages). |
-| `F1` | Help modal. |
-| `F2` | Model manager: load, unload, download, refresh. |
-| `F3` | Presets: apply, create, overwrite, delete, export, import. |
-| `F4` | Generation parameters and system prompt. |
-| `F5` | Regenerate the last response. |
-| `F6` | MCP servers for the current session. |
-| `F7` | Export the session as Markdown. |
-| `F8` | Copy the last assistant message (OSC 52 clipboard). |
-| `Esc` | Cancel generation, leave edit mode, close a modal, or return focus to the input. |
+| `Tab` / `Shift+Tab` | Cycle focus: input → transcript → chat sidebar → right panel. |
+| `↑` / `↓` | Move in the focused panel, transcript or list; on an empty input, edit your last message. In the slash palette: pick a command. |
+| `←` / `→` | Switch right panel tabs (models, prompt, presets, MCP, skills, system) when the panel is focused. |
+| `PgUp` / `PgDn` | Scroll the transcript; in the slash palette, move by a page. |
+| `Ctrl+N` | New chat. |
+| `Ctrl+K` | Search chats by title and message text. |
+| `F1` | Help modal with every key, panel and slash command overview. |
+| `Esc` | Close the panel or modal, cancel generation, leave edit mode, or return focus to the input. |
 | `Ctrl+C` | Cancel an in-flight generation; press twice within 2 seconds to quit. |
 
-In the sessions panel: `Enter` opens, `r` renames, `d` deletes (with confirmation), `n` starts a new session. In the models panel: `Enter` assigns the highlighted model to the session; `F2` opens the manager. Model manager keys: `Enter` load/unload, `d` download, `r` refresh. Loading a model asks for context length and only offers options supported by the model; GPU offload is performed through the official `lms` CLI.
+The three global bindings are configurable through `tui.keybindings.newSession`, `tui.keybindings.searchChats` and `tui.keybindings.help` (also editable in `/settings` → Keyboard shortcuts). Key labels in the status line, help modal and buttons follow the configured bindings.
+
+### Panels and lists
+
+- **Chat sidebar**: `↑`/`↓` selects a chat or folder, `Enter` opens it or folds the folder. Folder, move, pin, rename, delete, new-chat and width actions are available from the sidebar footer buttons, the mouse, the message/chat action menus and slash commands (`/folder`, `/move`, `/pin`, `/rename`, `/delete`, `/sort`). When the sidebar is focused, rows fade with distance from the selected chat.
+- **Right panel**: the tab bar shows `‹ active-tab n/6 ›`; `←`/`→` (or clicking `‹`/`›`) cycles tabs. Inside a tab, `↑`/`↓` moves and `Enter` opens, applies or toggles the highlighted row. `Tab` leaves the panel and returns to the input, `Esc` closes it. In the system tab the arrows scroll the monitor. The models tab also supports `Enter` to assign a model; `/models` opens the full model manager.
+- **Slash command palette**: typing `/` lists every matching command, one per line with a description and a `n/total` counter. The selected row stays centered like a drum, the list wraps at both ends, and rows fade with distance from the selection. Use `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`, the mouse wheel, `Tab` to complete, `Enter` to run and `Esc` to close. On narrow windows descriptions are hidden and only command names remain.
+- **Modal lists** (chat search, command palette from the header `menu`, model picker, model manager, settings, themes, presets, skills, MCP, folders): `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` move with wrap-around, `Enter` selects, `Esc` closes; rows are spaced out, the selected row is a full-width inverse bar centered in the list, and the rest fade toward the background. Click any row with the mouse. The list height shrinks to fit the terminal. Some modals also accept single-letter actions shown in their footer, for example `d` download and `r` refresh in the model manager, `n`/`u`/`d`/`e`/`i` in presets, `n`/`e`/`d` in skills.
+
+Loading a model shows a single page with all supported load options, asks for confirmation, and only offers options the model supports; GPU offload is applied through the official `lms` CLI. `CPU Thread Pool Size` is shown for reference because LM Studio's REST API and `lms` do not expose it.
 
 ### Slash commands
 
-Type `/` in the chat input to open the command palette. Use `↑`/`↓` to select, `Tab` to complete, and `Enter` to run a command. Commands include `/help`, `/new`, `/model [name]`, `/models`, `/load <model>`, `/unload <model>`, `/download <model>`, `/preset [name]`, `/params`, `/system [prompt]`, `/reasoning <mode>`, `/param <name> [value]`, `/sessions`, `/search [query]`, `/rename [title]`, `/delete`, `/export [path]`, `/copy`, `/mcp`, `/status`, `/server status|start|stop`, `/refresh`, and `/quit`. Writing `//text` sends a message beginning with a literal `/` instead of invoking a command. `/server start` and `/server stop` call the official `lms` CLI.
+Type `/` in the chat input to open the palette. Use `↑`/`↓` (or `PgUp`/`PgDn`, `Home`/`End`, mouse wheel) to select, `Tab` to complete, `Enter` to run a command, and `Esc` to close. Writing `//text` sends a message beginning with a literal `/` instead of invoking a command.
+
+Commands: `/help`, `/new`, `/model [name]`, `/models`, `/load [model]`, `/unload [model]`, `/download <model>`, `/downloads`, `/hf [query]`, `/preset [name]`, `/params`, `/param <name> [value]`, `/system [prompt]`, `/reasoning <off|on|low|medium|high|default>`, `/status`, `/server status|start|stop`, `/refresh`, `/settings`, `/sidebar`, `/sessions [query]`, `/search [query]`, `/rename [title]`, `/delete [session]`, `/export [path]`, `/copy`, `/attach [path]`, `/detach`, `/message`, `/thinking [n]`, `/branch [n]`, `/palette`, `/folder [name]`, `/move [folder]`, `/pin`, `/sort [updated|created|title]`, `/skills`, `/mcp`, `/quit`. `/server start` and `/server stop` call the official `lms` CLI.
 
 ## Configuration and data locations
 
@@ -121,7 +137,7 @@ Directories follow XDG conventions and can be overridden with environment variab
 | Cache | `~/.cache/lmterm/` | `LMTERM_CACHE_DIR` |
 | LM Studio home | `~/.lmstudio` (or pointer file) | `LMSTUDIO_HOME` / `LMS_HOME` |
 
-Files use private permissions where applicable: the config directory is created 0700, `credentials.json` and the SQLite database are 0600, and Markdown exports are written 0600. `lmterm config path` prints the resolved locations.
+Files use private permissions where applicable: the config directory is created 0700, `credentials.json` and the SQLite database are 0600, and Markdown exports are written 0600. `lmterm config path` prints the resolved locations. On Windows the same XDG-style names resolve under `%USERPROFILE%` (for example `%USERPROFILE%\.config\lmterm` and `%USERPROFILE%\.local\share\lmterm`) unless the env overrides below are set; private file modes are best-effort on Windows and rely on the user profile ACL.
 
 Runtime settings can come from environment variables:
 
@@ -131,9 +147,10 @@ Runtime settings can come from environment variables:
 
 Common config keys (inspect with `lmterm config list` and change with `lmterm config set <key> <value>`):
 
-- `endpoint`, `requestTimeoutMs`, `chatIdleTimeoutMs`, `lmsBinary`, `theme` (`graphite`), `monitorIntervalMs`, `defaultPresetId`, `mcpPolicy` (`confirm` or `configured`).
+- `endpoint`, `requestTimeoutMs`, `chatIdleTimeoutMs`, `lmsBinary`, `theme` (`rosewood` by default, or `graphite`), `monitorIntervalMs`, `defaultPresetId`, `mcpPolicy` (`confirm` or `configured`).
 - `defaults.temperature`, `defaults.topP`, `defaults.topK`, `defaults.minP`, `defaults.repeatPenalty`, `defaults.maxOutputTokens`, `defaults.contextLength`, `defaults.reasoning`.
-- `tui.showReasoning`, `tui.showToolCalls`, `tui.sidebarWidth`, `tui.monitorPanel`, `tui.targetFps`, `tui.mouse`.
+- `tui.showReasoning`, `tui.showToolCalls`, `tui.sidebarWidth`, `tui.leftWidth`, `tui.leftCollapsed`, `tui.sortMode`, `tui.monitorPanel`, `tui.targetFps`, `tui.mouse`, `tui.showModelLine`, `tui.animations`, `tui.thinkingCollapsed`, `tui.welcomeSeen`.
+- `tui.keybindings.newSession`, `tui.keybindings.searchChats`, `tui.keybindings.help` — the only global TUI shortcuts (defaults: `ctrl+n`, `ctrl+k`, `f1`).
 - `customThemes.<name>.<colorRole>` for custom TUI themes.
 
 Example:
