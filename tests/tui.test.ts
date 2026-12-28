@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createTestRenderer, type TestRendererSetup } from "@opentui/core/testing";
 import { makeTempEnv, MockLmStudio, json, writeSse, sampleModels, nativeChatEvents, waitFor, sleep, type MockHandler } from "./helpers.ts";
 import { buildContext, closeContext, type AppContext } from "../dist/cli/context.js";
@@ -396,6 +399,47 @@ test("TUI lists recorded downloads and opens the model manager from there", asyn
     await h.setup.flush();
     await h.setup.mockMouse.click(frame.split("\n")[row]!.indexOf("acme/older-gguf") + 1, row, undefined, { delayMs: 30 });
     await waitFrame(h.setup, (f) => f.includes("Model manager"));
+  } finally {
+    await h.close();
+  }
+});
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lmterm-attach-"));
+
+test("TUI attaches a text file and sends its content", async () => {
+  const h = await openTui(120, 34, (req, res) => {
+    if (req.path === "/api/v1/models") {
+      json(res, 200, sampleModels());
+      return;
+    }
+    if (req.path === "/api/v1/chat") {
+      writeSse(res, nativeChatEvents({ responseId: "file-1", text: "I read the file." }));
+      return;
+    }
+    json(res, 404, { error: { type: "not_found", message: req.path } });
+  });
+  try {
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    const file = path.join(tmpDir, `attachment-${Date.now()}.md`);
+    fs.writeFileSync(file, "hello from the attached note", "utf8");
+    await h.setup.mockInput.typeText(`/attach ${file}`);
+    h.setup.mockInput.pressEnter();
+    let frame = await waitFrame(h.setup, (f) => f.includes(path.basename(file)));
+    assert.match(frame, /txt .*attachment-/);
+    await h.setup.mockInput.typeText("read this please");
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("I read the file."));
+    await waitFor(() => {
+      const sessions = h.ctx.library.listSessions(10);
+      return sessions.length === 1 && h.ctx.library.listMessages(sessions[0]!.id).length === 2;
+    });
+    const session = h.ctx.library.listSessions(10)[0]!;
+    const user = h.ctx.library.listMessages(session.id)[0]!;
+    assert.equal(user.meta.attachments?.[0]?.name, path.basename(file));
+    assert.match(user.content, /hello from the attached note/);
+    assert.equal(fs.existsSync(user.meta.attachments![0]!.path), true);
+    frame = await waitFrame(h.setup, (f) => f.includes("txt attachment-"));
+    assert.match(frame, /I read the file\./);
   } finally {
     await h.close();
   }

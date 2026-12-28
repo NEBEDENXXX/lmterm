@@ -60,6 +60,7 @@ import {
 } from "../core/presets.js";
 import { describeIntegrationPolicy, readConfiguredMcpPlugins } from "../core/mcp.js";
 import { hfModelUrl, looksChatCapable, searchHuggingFaceModels, type HfModel } from "../core/huggingface.js";
+import { attachmentPromptText, imageAttachments, loadAttachment, storeAttachment, type LoadedAttachment } from "../core/attachments.js";
 import { createSessionWithDefaults } from "../core/session.js";
 import { sessionToMarkdown, writeSessionMarkdown } from "../core/export.js";
 import type { SystemSnapshot } from "../core/monitor.js";
@@ -376,6 +377,7 @@ export class TuiApp {
   private inputArea!: BoxRenderable;
   private noticeRow!: TextRenderable;
   private modelLine!: TextRenderable;
+  private attachBox!: BoxRenderable;
   private textarea!: TextareaRenderable;
   private drawerBox!: BoxRenderable;
   private drawerTabsBox!: BoxRenderable;
@@ -421,6 +423,7 @@ export class TuiApp {
   private pendingEditId: number | null = null;
   private readonly drafts = new Map<string, string>();
   private readonly messageRows = new Map<number, BoxRenderable>();
+  private attachments: LoadedAttachment[] = [];
   private readonly thinkingState = new Map<string, Map<number, boolean>>();
   private animationTimer: NodeJS.Timeout | null = null;
   private lastCtrlCAt = 0;
@@ -746,7 +749,7 @@ export class TuiApp {
     this.inputArea = new BoxRenderable(this.renderer, {
       id: "lmterm-input-area",
       width: "100%",
-      height: 5,
+      height: 6,
       flexShrink: 0,
       flexDirection: "column",
       backgroundColor: c.bg,
@@ -755,6 +758,13 @@ export class TuiApp {
       onMouseDown: (event) => {
         if (event.button === MouseButton.LEFT) this.focusInput();
       },
+    });
+    this.attachBox = new BoxRenderable(this.renderer, {
+      id: "lmterm-attachments",
+      width: "100%",
+      height: 1,
+      flexShrink: 0,
+      flexDirection: "row",
     });
     this.noticeRow = new TextRenderable(this.renderer, {
       id: "lmterm-notice",
@@ -798,6 +808,7 @@ export class TuiApp {
         if (event.button === MouseButton.LEFT) this.openModelPicker();
       },
     });
+    this.inputArea.add(this.attachBox);
     this.inputArea.add(this.noticeRow);
     this.inputArea.add(this.textarea);
     this.inputArea.add(this.modelLine);
@@ -931,6 +942,7 @@ export class TuiApp {
   private updateChrome(): void {
     this.renderHeader();
     this.renderModelLine();
+    this.renderAttachments();
     this.renderSidebar();
     this.renderDrawer();
     this.updateStatus();
@@ -2020,6 +2032,19 @@ export class TuiApp {
       }
     }
 
+    const sentFiles = message.meta.attachments ?? [];
+    if (sentFiles.length > 0) {
+      box.add(
+        new TextRenderable(this.renderer, {
+          id: `lmterm-msg-${message.id}-attachments`,
+          content: plainStyled(sentFiles.map((file) => `${file.kind === "image" ? "img" : "txt"} ${file.name}`).join("  "), { fg: c.dim }),
+          width: "100%",
+          height: 1,
+          wrapMode: "none",
+        }),
+      );
+    }
+
     const content = message.content.trim();
     if (content) {
       box.add(this.createMarkdown(`lmterm-msg-${message.id}-content`, message.content, false, c.text));
@@ -2861,6 +2886,21 @@ export class TuiApp {
       { name: "delete", args: "[session]", aliases: ["rm"], description: "Delete a session after confirmation", run: (args) => this.promptDeleteSession(args ? this.resolveSessionId(args) : this.activeSessionId) },
       { name: "export", args: "[path]", description: "Export the current session as Markdown", run: (args) => args ? this.exportSessionTo(this.unquoteSlashArg(args)) : this.openExportModal() },
       { name: "copy", aliases: ["yank"], description: "Copy the last assistant answer to clipboard", run: () => this.actionCopyLast() },
+      {
+        name: "attach", args: "[path]", description: "Attach a text or image file to the next message",
+        run: (args) => {
+          if (!args) return this.promptAttachFile();
+          const input = this.unquoteSlashArg(args);
+          const file = input.startsWith("~") ? path.join(process.env.HOME ?? "", input.slice(1)) : input;
+          const loaded = loadAttachment(file, this.ctx.paths.dataDir);
+          const stored = storeAttachment(this.ctx.paths.dataDir, loaded);
+          loaded.ref.path = stored;
+          this.attachments.push(loaded);
+          this.renderAttachments();
+          this.notify(`Attached ${loaded.ref.name}.`, "success", 2500);
+        },
+      },
+      { name: "detach", description: "Remove attachments waiting to be sent", run: () => this.clearAttachments() },
       { name: "palette", aliases: ["actions"], description: "Open the command palette", run: () => this.openCommandPalette() },
       { name: "message", aliases: ["msg"], description: "Copy, edit, delete or branch a message", run: () => this.actionMessageActions() },
       {
@@ -3183,6 +3223,103 @@ export class TuiApp {
     void this.runGeneration(text, branchFrom);
   }
 
+  private promptAttachFile(): void {
+    this.openInputModal({
+      title: "Attach file",
+      label: "Path to a text or image file:",
+      placeholder: "~/notes.md or ./screenshot.png",
+      help: "Enter attach · Esc cancel",
+      validate: (value) => (value.trim().length === 0 ? "Path cannot be empty." : null),
+      onSubmit: (value) => {
+        const input = value.trim();
+        const file = input.startsWith("~") ? path.join(process.env.HOME ?? "", input.slice(1)) : input;
+        try {
+          const loaded = loadAttachment(file, this.ctx.paths.dataDir);
+          if (loaded.ref.kind === "image") {
+            const model = this.activeSession.model ? this.models.find((item) => item.key === this.activeSession.model) : undefined;
+            if (model && !model.capabilities?.vision) {
+              throw new Error(`“${model.display_name || model.key}” is not a vision model, so it cannot read images.`);
+            }
+          }
+          const stored = storeAttachment(this.ctx.paths.dataDir, loaded);
+          loaded.ref.path = stored;
+          this.attachments.push(loaded);
+          this.renderAttachments();
+          this.notify(`Attached ${loaded.ref.name}.`, "success", 2500);
+        } catch (err) {
+          this.notify(`Cannot attach file: ${errorMessage(err)}`, "error", 7000);
+        }
+      },
+      onCancel: () => this.focusInput(),
+    });
+  }
+
+  private clearAttachments(): void {
+    if (this.attachments.length === 0) {
+      this.notify("No attachments waiting to be sent.", "info", 2000);
+      return;
+    }
+    this.attachments = [];
+    this.renderAttachments();
+    this.notify("Attachments cleared.", "info", 2000);
+  }
+
+  private renderAttachments(): void {
+    if (!this.attachBox) return;
+    const c = this.colors;
+    clearChildren(this.attachBox);
+    if (this.attachments.length === 0) {
+      this.attachBox.add(
+        new TextRenderable(this.renderer, {
+          id: "lmterm-attach-empty",
+          content: plainStyled(`  ${this.shortcutLabel("attach")} attach a file`, { fg: c.dim }),
+          width: "auto",
+          height: 1,
+          wrapMode: "none",
+          onMouseDown: (event) => {
+            if (event.button === MouseButton.LEFT) this.promptAttachFile();
+          },
+        }),
+      );
+      return;
+    }
+    this.attachments.forEach((item, index) => {
+      const label = `${item.ref.kind === "image" ? "img" : "txt"} ${item.ref.name} ×`;
+      const chip = new TextRenderable(this.renderer, {
+        id: `lmterm-attach-${item.ref.id}`,
+        content: plainStyled(` ${label} `, { fg: c.accent, bg: c.panel }),
+        width: "auto",
+        height: 1,
+        wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button !== MouseButton.LEFT) return;
+          event.stopPropagation();
+          this.attachments.splice(index, 1);
+          this.renderAttachments();
+        },
+        onMouseOver: () => {
+          chip.content = plainStyled(` ${label} `, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
+        },
+        onMouseOut: () => {
+          chip.content = plainStyled(` ${label} `, { fg: c.accent, bg: c.panel });
+        },
+      });
+      this.attachBox.add(chip);
+    });
+    this.attachBox.add(
+      new TextRenderable(this.renderer, {
+        id: "lmterm-attach-clear",
+        content: plainStyled(" clear ", { fg: c.dim }),
+        width: "auto",
+        height: 1,
+        wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button === MouseButton.LEFT) this.clearAttachments();
+        },
+      }),
+    );
+  }
+
   private async runGeneration(input: string, branchFromMessageId?: number): Promise<void> {
     if (this.generating) return;
     const sessionId = this.activeSessionId;
@@ -3203,11 +3340,30 @@ export class TuiApp {
     };
     this.rebuildTranscript(true);
     this.updateStatus();
+    const pendingAttachments = this.attachments;
+    const images = imageAttachments(pendingAttachments);
+    const targetModel = session.model ? this.models.find((item) => item.key === session.model) : undefined;
+    const vision = Boolean(targetModel?.capabilities?.vision);
+    if (images.length > 0 && !vision) {
+      this.notify(
+        targetModel
+          ? `“${targetModel.display_name || targetModel.key}” is not a vision model; images are skipped and only text is sent.`
+          : "No model is selected yet, so images cannot be checked; only text attachments are sent.",
+        "warning",
+        7000,
+      );
+    }
+    const attachmentText = attachmentPromptText(pendingAttachments) || undefined;
+    this.attachments = [];
+    this.renderAttachments();
     try {
       await this.ctx.chat.send({
         sessionId,
         input,
         branchFromMessageId,
+        ...(attachmentText ? { attachmentText } : {}),
+        ...(pendingAttachments.length > 0 ? { attachmentRefs: pendingAttachments.map((item) => item.ref) } : {}),
+        ...(vision && images.length > 0 ? { imageDataUrls: images.map((item) => item.dataUrl) } : {}),
         callbacks: {
           onUserMessage: () => {
             this.messages = this.ctx.library.listMessages(sessionId);
@@ -3796,6 +3952,8 @@ export class TuiApp {
       { id: "choose-model", label: "Choose model (alt)", description: "Pick the model with the secondary shortcut", group: "Models", binding: "chooseModel", run: () => this.openModelPicker() },
       { id: "search-models", label: "Search Hugging Face", description: "Find models on Hugging Face and download them through LM Studio", group: "Models", binding: "searchModels", run: () => this.openHfSearch() },
       { id: "downloads", label: "Downloads", description: "Recent model downloads and their progress", group: "Models", binding: "downloads", run: () => this.openDownloadsCenter() },
+      { id: "attach", label: "Attach file", description: "Attach a text file or an image to the next message", group: "Chat", binding: "attach", run: () => this.promptAttachFile() },
+      { id: "detach-all", label: "Clear attachments", description: "Remove every file waiting to be sent", group: "Chat", run: () => this.clearAttachments() },
       { id: "model-manager", label: "Model manager", description: "Load, unload and download models", group: "Models", binding: "modelManager", run: () => this.openModelManager() },
       { id: "refresh", label: "Refresh models", description: "Reconnect to LM Studio and reload the list", group: "Models", binding: "refresh", run: () => void this.refreshModels({ announce: true }) },
       { id: "presets", label: "Presets", description: "Apply or manage saved presets", group: "Settings", binding: "presets", run: () => this.openPresetsModal() },
