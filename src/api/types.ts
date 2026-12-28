@@ -59,6 +59,8 @@ export interface LoadModelOptions {
   flashAttention?: boolean;
   numExperts?: number;
   offloadKvCacheToGpu?: boolean;
+  maxParallelPredictions?: number;
+  ttlSeconds?: number;
   gpuOffload?: string;
   echoLoadConfig?: boolean;
 }

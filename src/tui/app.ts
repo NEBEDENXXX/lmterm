@@ -4,6 +4,7 @@ import {
   BoxRenderable,
   ClipboardTarget,
   MarkdownRenderable,
+  MouseButton,
   ScrollBoxRenderable,
   TextRenderable,
   TextareaRenderable,
@@ -17,14 +18,20 @@ import {
 } from "@opentui/core";
 import { buildContext, closeContext, type AppContext, type GlobalOptions } from "../cli/context.js";
 import { buildSyntaxStyle } from "./theme.js";
-import { ModalHost, type ModalItem, type ListModalOptions, type InputModalOptions, type ConfirmModalOptions } from "./modal.js";
+import { ModalHost, type ModalItem, type ListModalOptions, type InputModalOptions, type ConfirmModalOptions, type FormField } from "./modal.js";
 import { clearChildren, clamp, plainStyled, styled, type ChunkPart } from "./widgets.js";
 import {
+  DEFAULT_TUI_KEYBINDINGS,
   REASONING_MODES,
+  ROSEWOOD_THEME,
+  normalizeKeybinding,
   resolveTheme,
+  writeConfigFile,
+  type AppConfig,
   type GenerationParams,
   type ReasoningMode,
   type ThemeColors,
+  type TuiKeybindings,
 } from "../config/config.js";
 import { CancelledError, errorMessage } from "../api/errors.js";
 import type { ChatStats, LoadModelOptions, ModelInfo, OutputItem } from "../api/types.js";
@@ -66,7 +73,8 @@ import {
 import stringWidth from "string-width";
 
 type NoticeTone = "info" | "success" | "warning" | "error";
-type PanelFocus = "input" | "sessions" | "models";
+type PanelFocus = "input" | "sessions" | "models" | "system";
+type DrawerTab = "chats" | "models" | "system";
 
 interface NoticeState {
   text: string;
@@ -107,6 +115,8 @@ interface LoadFlowDraft {
   flashAttention?: boolean;
   offloadKvCacheToGpu?: boolean;
   numExperts?: number;
+  maxParallelPredictions?: number;
+  ttlSeconds?: number;
 }
 
 interface SlashCommandDef {
@@ -208,8 +218,6 @@ function formatMemoryUsed(mem: SystemSnapshot["memory"]): string {
   return `${formatBytes(mem.usedBytes, 1)}/${formatBytes(mem.totalBytes, 1)} (${formatPercent(usedPct)})`;
 }
 
-type LoadFlowStage = "context" | "method" | "gpu" | "eval" | "flash" | "kv" | "experts" | "confirm";
-
 function parseTriState(raw: string): boolean | undefined | "invalid" {
   const value = raw.trim().toLowerCase();
   if (!value || value === "auto" || value === "default") return undefined;
@@ -226,6 +234,34 @@ interface ParamFieldDef {
   integer?: boolean;
   min?: number;
   max?: number;
+}
+
+const KEYBINDING_LABELS: Array<[keyof TuiKeybindings, string]> = [
+  ["newSession", "New session"],
+  ["modelPicker", "Choose model"],
+  ["search", "Search sessions"],
+  ["refresh", "Refresh models"],
+  ["editLast", "Edit last message"],
+  ["help", "Help"],
+  ["modelManager", "Model manager"],
+  ["presets", "Presets"],
+  ["params", "Chat parameters"],
+  ["regenerate", "Regenerate answer"],
+  ["mcp", "MCP servers"],
+  ["export", "Export chat"],
+  ["copyLast", "Copy last answer"],
+  ["settings", "Settings"],
+];
+
+function keyMatchesBinding(key: KeyEvent, binding: string): boolean {
+  const parts = binding.split("+");
+  const name = parts[parts.length - 1];
+  if (name !== key.name.toLowerCase()) return false;
+  const modifiers = new Set(parts.slice(0, -1));
+  return key.ctrl === modifiers.has("ctrl")
+    && key.option === modifiers.has("alt")
+    && key.shift === modifiers.has("shift")
+    && key.meta === modifiers.has("meta");
 }
 
 const PARAM_FIELDS: ParamFieldDef[] = [
@@ -252,14 +288,10 @@ export class TuiApp {
 
   private root!: BoxRenderable;
   private headerTitle!: TextRenderable;
+  private headerSession!: TextRenderable;
   private headerStatus!: TextRenderable;
   private headerBox!: BoxRenderable;
   private bodyBox!: BoxRenderable;
-  private sidebarBox!: BoxRenderable;
-  private sessionsLabel!: TextRenderable;
-  private sessionsScroll!: ScrollBoxRenderable;
-  private modelsLabel!: TextRenderable;
-  private modelsScroll!: ScrollBoxRenderable;
   private mainBox!: BoxRenderable;
   private transcript!: ScrollBoxRenderable;
   private slashBox!: BoxRenderable;
@@ -267,12 +299,14 @@ export class TuiApp {
   private inputArea!: BoxRenderable;
   private noticeRow!: TextRenderable;
   private textarea!: TextareaRenderable;
-  private paramsRow!: TextRenderable;
-  private monitorBox!: BoxRenderable;
-  private monitorText!: TextRenderable;
-  private footerBox!: BoxRenderable;
-  private footerHints!: TextRenderable;
-  private footerVitals!: TextRenderable;
+  private drawerBox!: BoxRenderable;
+  private drawerTabsBox!: BoxRenderable;
+  private drawerChatsTab!: TextRenderable;
+  private drawerModelsTab!: TextRenderable;
+  private drawerSystemTab!: TextRenderable;
+  private drawerClose!: TextRenderable;
+  private drawerScroll!: ScrollBoxRenderable;
+  private drawerActionsBox!: BoxRenderable;
 
   private sessions: Session[] = [];
   private activeSessionId = "";
@@ -293,6 +327,8 @@ export class TuiApp {
   private healthBusy = false;
 
   private focus: PanelFocus = "input";
+  private drawerOpen = false;
+  private drawerTab: DrawerTab = "chats";
   private sessionIndex = 0;
   private modelIndex = 0;
   private generating = false;
@@ -301,9 +337,6 @@ export class TuiApp {
   private pendingEditId: number | null = null;
   private lastCtrlCAt = 0;
   private lastParamIndex = 0;
-  private lastSidebarSignature = "";
-  private sidebarVisible = true;
-  private monitorVisible = false;
   private slashMatches: SlashCommandDef[] = [];
   private slashIndex = 0;
   private slashOpen = false;
@@ -359,7 +392,6 @@ export class TuiApp {
     this.loadActiveSession();
     this.applyResponsiveLayout();
     this.updateChrome();
-    this.renderSidebar();
     this.updateFocus();
 
     this.startBackgroundLoops();
@@ -447,26 +479,66 @@ export class TuiApp {
       id: "lmterm-header",
       width: "100%",
       height: 1,
+      flexShrink: 0,
       flexDirection: "row",
       backgroundColor: c.bgAlt,
     });
     this.headerTitle = new TextRenderable(this.renderer, {
       id: "lmterm-header-title",
-      content: "",
-      flexGrow: 1,
-      height: 1,
-      wrapMode: "none",
-      bg: c.bgAlt,
-    });
-    this.headerStatus = new TextRenderable(this.renderer, {
-      id: "lmterm-header-status",
-      content: "",
+      content: plainStyled(" lmterm", { fg: c.accent, bold: true }),
+      width: "auto",
       flexShrink: 0,
       height: 1,
       wrapMode: "none",
       bg: c.bgAlt,
     });
+    this.headerSession = new TextRenderable(this.renderer, {
+      id: "lmterm-header-session",
+      content: "",
+      flexGrow: 1,
+      minWidth: 0,
+      height: 1,
+      wrapMode: "none",
+      bg: c.bgAlt,
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.openDrawer("chats");
+      },
+    });
     this.headerBox.add(this.headerTitle);
+    this.headerBox.add(this.headerSession);
+    const addHeaderAction = (label: string, id: string, action: () => void) => {
+      const button = new TextRenderable(this.renderer, {
+        id: `lmterm-action-${id}`,
+        content: plainStyled(` ${label} `, { fg: c.muted, bg: c.bgAlt }),
+        width: "auto",
+        height: 1,
+        wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button === MouseButton.LEFT) action();
+        },
+        onMouseOver: () => {
+          button.content = plainStyled(` ${label} `, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
+        },
+        onMouseOut: () => {
+          button.content = plainStyled(` ${label} `, { fg: c.muted, bg: c.bgAlt });
+        },
+      });
+      this.headerBox.add(button);
+    };
+    addHeaderAction("+ new", "new", () => void this.actionNewSession());
+    addHeaderAction("chats", "chats", () => this.openDrawer("chats"));
+    addHeaderAction("models", "models", () => this.openDrawer("models"));
+    addHeaderAction("settings", "settings", () => this.openSettingsModal());
+    addHeaderAction("menu", "menu", () => this.openCommandMenu());
+    this.headerStatus = new TextRenderable(this.renderer, {
+      id: "lmterm-header-status",
+      content: "",
+      width: "auto",
+      flexShrink: 0,
+      height: 1,
+      wrapMode: "none",
+      bg: c.bgAlt,
+    });
     this.headerBox.add(this.headerStatus);
     this.root.add(this.headerBox);
 
@@ -479,56 +551,6 @@ export class TuiApp {
       backgroundColor: c.bg,
     });
     this.root.add(this.bodyBox);
-
-    this.sidebarBox = new BoxRenderable(this.renderer, {
-      id: "lmterm-sidebar",
-      width: this.sidebarWidth(),
-      height: "100%",
-      flexShrink: 0,
-      flexDirection: "column",
-      border: true,
-      borderColor: c.border,
-      backgroundColor: c.panel,
-    });
-    this.sessionsLabel = new TextRenderable(this.renderer, {
-      id: "lmterm-sessions-label",
-      content: "",
-      width: "100%",
-      height: 1,
-      wrapMode: "none",
-    });
-    this.sessionsScroll = new ScrollBoxRenderable(this.renderer, {
-      id: "lmterm-sessions-scroll",
-      width: "100%",
-      flexGrow: 1,
-      minHeight: 1,
-      scrollY: true,
-      scrollX: false,
-      stickyScroll: false,
-      backgroundColor: "transparent",
-    });
-    this.modelsLabel = new TextRenderable(this.renderer, {
-      id: "lmterm-models-label",
-      content: "",
-      width: "100%",
-      height: 1,
-      wrapMode: "none",
-    });
-    this.modelsScroll = new ScrollBoxRenderable(this.renderer, {
-      id: "lmterm-models-scroll",
-      width: "100%",
-      flexGrow: 1,
-      minHeight: 1,
-      scrollY: true,
-      scrollX: false,
-      stickyScroll: false,
-      backgroundColor: "transparent",
-    });
-    this.sidebarBox.add(this.sessionsLabel);
-    this.sidebarBox.add(this.sessionsScroll);
-    this.sidebarBox.add(this.modelsLabel);
-    this.sidebarBox.add(this.modelsScroll);
-    this.bodyBox.add(this.sidebarBox);
 
     this.mainBox = new BoxRenderable(this.renderer, {
       id: "lmterm-main",
@@ -545,15 +567,16 @@ export class TuiApp {
       width: "100%",
       flexGrow: 1,
       minHeight: 1,
-      border: true,
-      borderColor: c.border,
       backgroundColor: c.bg,
       stickyScroll: true,
       stickyStart: "bottom",
       scrollY: true,
       scrollX: false,
-      paddingLeft: 1,
-      paddingRight: 1,
+      paddingLeft: 2,
+      paddingRight: 2,
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.focusInput();
+      },
     });
     this.mainBox.add(this.transcript);
 
@@ -563,9 +586,9 @@ export class TuiApp {
       height: 0,
       flexShrink: 0,
       flexDirection: "column",
-      border: true,
-      borderColor: c.accent,
       backgroundColor: c.panel,
+      paddingLeft: 1,
+      paddingRight: 1,
       visible: false,
     });
     this.slashText = new TextRenderable(this.renderer, {
@@ -581,10 +604,15 @@ export class TuiApp {
     this.inputArea = new BoxRenderable(this.renderer, {
       id: "lmterm-input-area",
       width: "100%",
-      height: 5,
+      height: 4,
       flexShrink: 0,
       flexDirection: "column",
       backgroundColor: c.bg,
+      paddingLeft: 1,
+      paddingRight: 1,
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.focusInput();
+      },
     });
     this.noticeRow = new TextRenderable(this.renderer, {
       id: "lmterm-notice",
@@ -599,7 +627,7 @@ export class TuiApp {
       width: "100%",
       height: 3,
       initialValue: "",
-      placeholder: "Message — Enter to send, Shift+Enter for newline",
+      placeholder: "Message",
       backgroundColor: c.inputBg,
       textColor: c.text,
       focusedBackgroundColor: c.inputBg,
@@ -615,24 +643,18 @@ export class TuiApp {
     });
     this.textarea.onSubmit = () => this.submitInput();
     this.textarea.onContentChange = () => this.refreshSlashPalette();
-    this.paramsRow = new TextRenderable(this.renderer, {
-      id: "lmterm-params",
-      content: "",
-      width: "100%",
-      height: 1,
-      wrapMode: "none",
-      paddingLeft: 1,
-    });
     this.inputArea.add(this.noticeRow);
     this.inputArea.add(this.textarea);
-    this.inputArea.add(this.paramsRow);
     this.mainBox.add(this.inputArea);
 
-    this.monitorBox = new BoxRenderable(this.renderer, {
-      id: "lmterm-monitor",
-      width: 26,
+    this.drawerBox = new BoxRenderable(this.renderer, {
+      id: "lmterm-drawer",
+      position: "absolute",
+      top: 0,
+      right: 0,
+      width: this.drawerWidth(),
       height: "100%",
-      flexShrink: 0,
+      zIndex: 50,
       flexDirection: "column",
       border: true,
       borderColor: c.border,
@@ -641,73 +663,94 @@ export class TuiApp {
       paddingRight: 1,
       visible: false,
     });
-    this.monitorText = new TextRenderable(this.renderer, {
-      id: "lmterm-monitor-text",
-      content: "",
-      width: "100%",
-      height: "auto",
-      wrapMode: "none",
-    });
-    this.monitorBox.add(this.monitorText);
-    this.bodyBox.add(this.monitorBox);
-
-    this.footerBox = new BoxRenderable(this.renderer, {
-      id: "lmterm-footer",
+    this.drawerTabsBox = new BoxRenderable(this.renderer, {
+      id: "lmterm-drawer-tabs",
       width: "100%",
       height: 1,
+      flexShrink: 0,
       flexDirection: "row",
-      backgroundColor: c.bgAlt,
     });
-    this.footerHints = new TextRenderable(this.renderer, {
-      id: "lmterm-footer-hints",
-      content: "",
+    const makeDrawerTab = (id: string, action: () => void): TextRenderable => {
+      const tab = new TextRenderable(this.renderer, {
+        id,
+        content: "",
+        width: "auto",
+        height: 1,
+        wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button === MouseButton.LEFT) action();
+        },
+        onMouseOver: () => {
+          tab.content = plainStyled(tab.plainText.trim(), { fg: this.colors.selectedFg, bg: this.colors.accentSoft, bold: true });
+        },
+        onMouseOut: () => {
+          this.renderDrawerTabs();
+        },
+      });
+      this.drawerTabsBox.add(tab);
+      return tab;
+    };
+    this.drawerChatsTab = makeDrawerTab("lmterm-drawer-tab-chats", () => this.openDrawer("chats"));
+    this.drawerModelsTab = makeDrawerTab("lmterm-drawer-tab-models", () => this.openDrawer("models"));
+    this.drawerSystemTab = makeDrawerTab("lmterm-drawer-tab-system", () => this.openDrawer("system"));
+    const spacer = new BoxRenderable(this.renderer, {
+      id: "lmterm-drawer-spacer",
       flexGrow: 1,
       height: 1,
-      wrapMode: "none",
-      bg: c.bgAlt,
     });
-    this.footerVitals = new TextRenderable(this.renderer, {
-      id: "lmterm-footer-vitals",
-      content: "",
-      flexShrink: 0,
+    this.drawerTabsBox.add(spacer);
+    this.drawerClose = new TextRenderable(this.renderer, {
+      id: "lmterm-drawer-close",
+      content: plainStyled(" × ", { fg: c.muted, bold: true }),
+      width: "auto",
       height: 1,
       wrapMode: "none",
-      bg: c.bgAlt,
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.closeDrawer();
+      },
+      onMouseOver: () => {
+        this.drawerClose.content = plainStyled(" × ", { fg: c.selectedFg, bg: c.accentSoft, bold: true });
+      },
+      onMouseOut: () => {
+        this.drawerClose.content = plainStyled(" × ", { fg: c.muted, bold: true });
+      },
     });
-    this.footerBox.add(this.footerHints);
-    this.footerBox.add(this.footerVitals);
-    this.root.add(this.footerBox);
+    this.drawerTabsBox.add(this.drawerClose);
+    this.drawerBox.add(this.drawerTabsBox);
+
+    this.drawerScroll = new ScrollBoxRenderable(this.renderer, {
+      id: "lmterm-drawer-scroll",
+      width: "100%",
+      flexGrow: 1,
+      minHeight: 1,
+      scrollY: true,
+      scrollX: false,
+      stickyScroll: false,
+      backgroundColor: "transparent",
+    });
+    this.drawerBox.add(this.drawerScroll);
+
+    this.drawerActionsBox = new BoxRenderable(this.renderer, {
+      id: "lmterm-drawer-actions",
+      width: "100%",
+      height: 1,
+      flexShrink: 0,
+      flexDirection: "row",
+    });
+    this.drawerBox.add(this.drawerActionsBox);
+
+    this.bodyBox.add(this.drawerBox);
   }
 
-  private sidebarWidth(): number {
+  private drawerWidth(): number {
     const width = this.renderer.width || 80;
-    const configured = this.ctx.config.tui.sidebarWidth;
-    if (width >= 100) return configured;
-    if (width >= 80) return Math.min(configured, 22);
-    return 0;
-  }
-
-  private computeResponsive(): { sidebarWidth: number; sidebarVisible: boolean; monitorVisible: boolean } {
-    const width = this.renderer.width || 80;
-    const sidebarWidth = this.sidebarWidth();
-    const sidebarVisible = sidebarWidth > 0;
-    const monitorVisible = this.ctx.config.tui.monitorPanel && width >= 110;
-    return { sidebarWidth, sidebarVisible, monitorVisible };
+    const configured = Math.max(36, this.ctx.config.tui.sidebarWidth);
+    return Math.min(configured, Math.max(20, width - 2));
   }
 
   private applyResponsiveLayout(): void {
-    const { sidebarWidth, sidebarVisible, monitorVisible } = this.computeResponsive();
-    this.sidebarVisible = sidebarVisible;
-    this.monitorVisible = monitorVisible;
-    this.sidebarBox.visible = sidebarVisible;
-    if (sidebarVisible) this.sidebarBox.width = sidebarWidth;
-    this.monitorBox.visible = monitorVisible;
-    this.footerVitals.visible = !monitorVisible;
-    if (!sidebarVisible && this.focus !== "input") {
-      this.focus = "input";
-    }
+    this.drawerBox.width = this.drawerWidth();
     if (this.modal) this.modal.relayout();
-    this.renderSidebar();
     this.updateChrome();
   }
 
@@ -715,61 +758,42 @@ export class TuiApp {
     if (this.disposed) return;
     this.applyResponsiveLayout();
     this.updateFocus();
-    this.renderMonitor();
     if (this.slashOpen) this.renderSlashPalette();
-    this.updateFooter();
   }
 
   private updateChrome(): void {
+    this.renderHeader();
+    this.renderDrawer();
+    this.updateStatus();
+  }
+
+  private renderHeader(): void {
+    if (!this.headerSession || !this.headerStatus) return;
+    const c = this.colors;
     const session = this.activeSession;
     const title = session.title || "New chat";
-    this.headerTitle.content = styled([
-      [" LM ", { fg: this.colors.accent, bold: true }],
-      ["TERMINAL", { fg: this.colors.text, bold: true }],
-      ["  ·  ", { fg: this.colors.dim }],
-      [truncate(title, Math.max(8, this.renderer.width - 44)), { fg: this.colors.muted }],
-    ]);
-    const statusTone = this.online ? this.colors.success : this.colors.error;
+    const width = this.renderer.width || 80;
+    const bg = { bg: c.bgAlt };
+    this.headerSession.content = plainStyled(`  ·  ${truncate(title, Math.max(6, width - 68))}`, { fg: c.muted, ...bg });
     const loadedCount = this.models.filter((m) => modelLoaded(m)).length;
-    const statusParts: ChunkPart[] = [
-      [this.online ? "● online" : "○ offline", { fg: statusTone, bold: true }],
+    const tone = this.online ? c.success : c.error;
+    const status: ChunkPart[] = [
+      [" ", { ...bg }],
+      [this.online ? "● online" : "○ offline", { fg: tone, bold: true, ...bg }],
     ];
     if (this.online) {
-      statusParts.push([`  ${loadedCount}/${this.models.length} loaded`, { fg: this.colors.dim }]);
+      status.push([` ${loadedCount}/${this.models.length} `, { fg: c.dim, ...bg }]);
     } else if (this.headerDetail) {
-      statusParts.push([`  ${this.headerDetail}`, { fg: this.colors.error }]);
+      status.push([" ", { ...bg }]);
+    } else {
+      status.push([" ", { ...bg }]);
     }
-    statusParts.push([" ", {}]);
-    this.headerStatus.content = styled(statusParts);
-    this.updateParamsRow();
-    this.updateFooter();
-    this.updateStatus();
+    this.headerStatus.content = styled(status);
   }
 
   private presetNameFor(session: Session): string | null {
     if (!session.presetId) return null;
     return this.ctx.library.getPreset(session.presetId)?.name ?? null;
-  }
-
-  private updateParamsRow(): void {
-    const session = this.activeSession;
-    const g = session.generation;
-    const modelLabel = session.model ?? "auto";
-    const modelMissing = session.model ? !this.models.some((m) => m.key === session.model) && this.online : false;
-    const preset = this.presetNameFor(session);
-    const parts: ChunkPart[] = [
-      [" model ", { fg: this.colors.dim }],
-      [modelLabel, { fg: modelMissing ? this.colors.warning : this.colors.accent, bold: true }],
-      [modelMissing ? " (unavailable)" : "", { fg: this.colors.warning }],
-      ["  │  ", { fg: this.colors.border }],
-      ["preset ", { fg: this.colors.dim }],
-      [preset ?? "—", { fg: preset ? this.colors.success : this.colors.muted }],
-      ["  │  ", { fg: this.colors.border }],
-      [`temp ${generationNumberText(g.temperature)} · top_p ${generationNumberText(g.topP)} · top_k ${generationNumberText(g.topK)} · min_p ${generationNumberText(g.minP)} · rep ${generationNumberText(g.repeatPenalty)} · max ${generationNumberText(g.maxOutputTokens)} · ctx ${generationNumberText(g.contextLength)} · reasoning ${g.reasoning ?? "default"}`, { fg: this.colors.muted }],
-    ];
-    const reserved = (this.sidebarVisible ? this.sidebarWidth() : 0) + (this.monitorVisible ? 26 : 0);
-    const available = Math.max(10, (this.renderer.width || 80) - reserved - 2);
-    this.paramsRow.content = styled(this.clipParts(parts, available));
   }
 
   private paintNotice(width: number): ReturnType<typeof plainStyled> {
@@ -782,9 +806,8 @@ export class TuiApp {
   }
 
   private updateStatus(): void {
-    const width = Math.max(20, this.renderer.width - 2);
+    const width = Math.max(20, this.renderer.width - 4);
     if (this.generating && this.draft) {
-      // Notices such as the Ctrl+C cancel hint must stay visible while a stream is running.
       if (this.notice) {
         this.noticeRow.content = this.paintNotice(width);
         return;
@@ -804,7 +827,7 @@ export class TuiApp {
       return;
     }
     if (this.loadingModel) {
-      this.noticeRow.content = plainStyled(` ⏳ Loading ${truncate(this.loadingModel, width - 16)}… this can take a while`, { fg: this.colors.accent });
+      this.noticeRow.content = plainStyled(` Loading ${truncate(this.loadingModel, width - 30)}…`, { fg: this.colors.accent });
       return;
     }
     if (this.download) {
@@ -825,14 +848,14 @@ export class TuiApp {
       return;
     }
     if (this.pendingEditId !== null) {
-      this.noticeRow.content = plainStyled(" ✎ Editing your last message — Enter to resend, Esc to cancel", { fg: this.colors.warning });
+      this.noticeRow.content = plainStyled(" Editing your last message — Enter to resend, Esc to cancel", { fg: this.colors.warning });
       return;
     }
     if (!this.online && this.headerDetail) {
       this.noticeRow.content = plainStyled(` ○ LM Studio is unreachable — ${truncate(this.headerDetail, width - 30)}`, { fg: this.colors.error });
       return;
     }
-    this.noticeRow.content = plainStyled(" Enter send · Shift+Enter newline · F1 help", { fg: this.colors.dim });
+    this.noticeRow.content = plainStyled("", {});
   }
 
   private notify(text: string, tone: NoticeTone = "info", ttlMs = 6000): void {
@@ -849,163 +872,69 @@ export class TuiApp {
     this.updateStatus();
   }
 
-  private updateFooter(): void {
-    const width = this.renderer.width || 80;
-    const c = this.colors;
-    let hints: ChunkPart[];
-    if (this.generating) {
-      hints = [
-        [" Esc", { fg: c.accent, bold: true }],
-        [" cancel", { fg: c.muted }],
-        ["  ·  ", { fg: c.dim }],
-        ["Ctrl+C", { fg: c.accent, bold: true }],
-        [" cancel", { fg: c.muted }],
-        ["  ·  ", { fg: c.dim }],
-        ["F1", { fg: c.accent, bold: true }],
-        [" help", { fg: c.muted }],
-      ];
-    } else if (this.focus === "sessions") {
-      hints = [
-        [" ↑↓", { fg: c.accent, bold: true }],
-        [" select  ", { fg: c.muted }],
-        ["Enter", { fg: c.accent, bold: true }],
-        [" open  ", { fg: c.muted }],
-        ["r", { fg: c.accent, bold: true }],
-        [" rename  ", { fg: c.muted }],
-        ["d", { fg: c.accent, bold: true }],
-        [" delete  ", { fg: c.muted }],
-        ["n", { fg: c.accent, bold: true }],
-        [" new  ", { fg: c.muted }],
-        ["Esc", { fg: c.accent, bold: true }],
-        [" input", { fg: c.muted }],
-      ];
-    } else if (this.focus === "models") {
-      hints = [
-        [" ↑↓", { fg: c.accent, bold: true }],
-        [" select  ", { fg: c.muted }],
-        ["Enter", { fg: c.accent, bold: true }],
-        [" use model  ", { fg: c.muted }],
-        ["F2", { fg: c.accent, bold: true }],
-        [" manage  ", { fg: c.muted }],
-        ["Esc", { fg: c.accent, bold: true }],
-        [" input", { fg: c.muted }],
-      ];
-    } else if (width < 90) {
-      hints = [
-        [" Enter", { fg: c.accent, bold: true }],
-        [" send  ", { fg: c.muted }],
-        ["Tab", { fg: c.accent, bold: true }],
-        [" panels  ", { fg: c.muted }],
-        ["F1", { fg: c.accent, bold: true }],
-        [" help  ", { fg: c.muted }],
-        ["Ctrl+C", { fg: c.accent, bold: true }],
-        [" quit", { fg: c.muted }],
-      ];
-    } else {
-      hints = [
-        [" Enter", { fg: c.accent, bold: true }],
-        [" send  ", { fg: c.muted }],
-        ["Shift+Enter", { fg: c.accent, bold: true }],
-        [" newline  ", { fg: c.muted }],
-        ["Tab", { fg: c.accent, bold: true }],
-        [" panels  ", { fg: c.muted }],
-        ["F1", { fg: c.accent, bold: true }],
-        [" help", { fg: c.muted }],
-      ];
-    }
-    const maxHints = Math.max(12, width - (this.monitorVisible ? 2 : 32));
-    this.footerHints.content = styled(this.clipParts(hints, maxHints));
-    this.updateFooterVitals();
-  }
-
-  private clipParts(parts: ChunkPart[], maxWidth: number): ChunkPart[] {
-    const out: ChunkPart[] = [];
-    let remaining = maxWidth;
-    for (const part of parts) {
-      if (remaining <= 0) break;
-      if (Array.isArray(part)) {
-        const [text, style] = part;
-        const w = stringWidth(text);
-        if (w <= remaining) {
-          out.push(part);
-          remaining -= w;
-        } else {
-          out.push([truncate(text, remaining, ""), style ?? {}]);
-          remaining = 0;
-        }
-      } else {
-        out.push(part);
-        remaining -= 1;
-      }
-    }
-    return out;
-  }
-
-  private updateFooterVitals(): void {
-    if (this.monitorVisible) {
-      this.footerVitals.content = "";
-      this.footerVitals.visible = false;
-      return;
-    }
-    this.footerVitals.visible = true;
-    const snap = this.snapshot;
-    if (!snap) {
-      this.footerVitals.content = plainStyled("", { fg: this.colors.dim });
-      return;
-    }
-    const bits: string[] = [];
-    if (snap.cpuPercent !== null) bits.push(`CPU ${formatPercent(snap.cpuPercent)}`);
-    if (snap.memory) {
-      const pct = snap.memory.totalBytes > 0 ? (snap.memory.usedBytes / snap.memory.totalBytes) * 100 : null;
-      bits.push(`RAM ${formatPercent(pct)}`);
-    }
-    const gpu = snap.gpus[0];
-    if (gpu) {
-      const vram = gpu.vramUsedBytes !== null && gpu.vramTotalBytes !== null && gpu.vramTotalBytes > 0
-        ? ` ${formatPercent((gpu.vramUsedBytes / gpu.vramTotalBytes) * 100)}`
-        : "";
-      bits.push(`GPU ${formatPercent(gpu.utilizationPercent)}${vram}`);
-    }
-    this.footerVitals.content = plainStyled(` ${bits.join(" · ")} `, { fg: this.colors.dim });
-  }
-
   private onModalClosed(): void {
     if (this.disposed) return;
-    // A follow-up modal opened by a callback will blur the input again.
-    if (!this.modal.isOpen) {
-      this.focus = "input";
+    if (!this.modal.isOpen) this.focusInput();
+  }
+
+  private focusInput(): void {
+    const changed = this.focus !== "input" || this.drawerOpen;
+    this.focus = "input";
+    this.drawerOpen = false;
+    if (changed) {
       this.updateFocus();
-      this.updateFooter();
+    } else if (!this.modal?.isOpen) {
+      this.textarea.focus();
     }
   }
 
-  private setFocus(focus: PanelFocus): void {
-    if ((focus === "sessions" || focus === "models") && !this.sidebarVisible) focus = "input";
-    if (focus !== "input") this.closeSlashPalette();
-    if (focus === "sessions") {
+  private openDrawer(tab: DrawerTab): void {
+    if (tab === "system" && !this.ctx.config.tui.monitorPanel) return;
+    this.focus = tab === "chats" ? "sessions" : tab === "models" ? "models" : "system";
+    this.drawerOpen = true;
+    this.drawerTab = tab;
+    this.closeSlashPalette();
+    if (tab === "chats") {
       const idx = this.sessions.findIndex((s) => s.id === this.activeSessionId);
       this.sessionIndex = idx >= 0 ? idx : clamp(this.sessionIndex, 0, Math.max(0, this.sessions.length - 1));
     }
-    if (focus === "models") this.syncModelIndexToSession();
-    this.focus = focus;
+    if (tab === "models") this.syncModelIndexToSession();
     this.updateFocus();
+  }
+
+  private closeDrawer(): void {
+    if (!this.drawerOpen && this.focus === "input") {
+      if (!this.modal?.isOpen) this.textarea.focus();
+      return;
+    }
+    this.drawerOpen = false;
+    this.focus = "input";
+    this.updateFocus();
+  }
+
+  private setFocus(focus: PanelFocus): void {
+    if (focus === "input") {
+      this.focusInput();
+      return;
+    }
+    this.openDrawer(focus === "sessions" ? "chats" : focus === "models" ? "models" : "system");
   }
 
   private updateFocus(): void {
     if (!this.textarea) return;
     const modalOpen = Boolean(this.modal?.isOpen);
+    if (this.drawerOpen && this.focus === "input") this.drawerOpen = false;
+    this.drawerBox.visible = this.drawerOpen;
+    this.drawerBox.borderColor = this.focus === "input" ? this.colors.border : this.colors.borderFocus;
     if (this.focus === "input" && !modalOpen) this.textarea.focus();
     else this.textarea.blur();
-    this.sidebarBox.borderColor = this.focus === "input" ? this.colors.border : this.colors.borderFocus;
-    this.renderSidebar();
-    this.updateFooter();
+    this.renderDrawer();
   }
 
   private cycleFocus(dir: 1 | -1): void {
-    const order: PanelFocus[] = ["input"];
-    if (this.sidebarVisible) order.push("sessions", "models");
+    const order: PanelFocus[] = ["input", "sessions", "models"];
     const idx = order.indexOf(this.focus);
-    const next = order[(idx + dir + order.length) % order.length]!;
+    const next = idx < 0 ? (dir > 0 ? "input" : "models") : order[(idx + dir + order.length) % order.length]!;
     this.setFocus(next);
   }
 
@@ -1021,118 +950,162 @@ export class TuiApp {
     this.modelIndex = clamp(this.modelIndex, 0, Math.max(0, this.models.length - 1));
   }
 
-  private renderSidebar(): void {
-    if (!this.sessionsScroll || !this.modelsScroll) return;
-    const { sidebarWidth, sidebarVisible } = this.computeResponsive();
-    if (!sidebarVisible) return;
-    const inner = Math.max(8, sidebarWidth - 2);
-    const signature = JSON.stringify([
-      this.focus,
-      this.activeSessionId,
-      this.sessionIndex,
-      this.modelIndex,
-      inner,
-      this.ctx.config.tui.sidebarWidth,
-      this.sessions.map((s) => [s.id, s.title, s.updatedAt]),
-      this.models.map((m) => [m.key, m.display_name, m.loaded_instances.length]),
-      this.activeSession.model,
-    ]);
-    if (signature === this.lastSidebarSignature) return;
-    this.lastSidebarSignature = signature;
-
+  private renderDrawerTabs(): void {
+    if (!this.drawerChatsTab || !this.drawerModelsTab || !this.drawerSystemTab) return;
     const c = this.colors;
+    const active = this.drawerTab;
     const loadedCount = this.models.filter((m) => modelLoaded(m)).length;
+    const tabText = (label: string, selected: boolean) =>
+      plainStyled(` ${label} `, {
+        fg: selected ? c.selectedFg : c.muted,
+        bg: selected ? c.accentSoft : c.panel,
+        bold: selected,
+      });
+    this.drawerChatsTab.content = tabText("chats", active === "chats");
+    this.drawerModelsTab.content = tabText(`models ${loadedCount}/${this.models.length}`, active === "models");
+    this.drawerSystemTab.content = tabText("system", active === "system");
+    this.drawerSystemTab.visible = this.ctx.config.tui.monitorPanel;
+  }
 
-    this.sessionsLabel.content = styled([
-      [" ", { fg: c.dim }],
-      ["SESSIONS", { fg: this.focus === "sessions" ? c.accent : c.muted, bold: this.focus === "sessions" }],
-      [`  ${this.sessions.length}`, { fg: c.dim }],
-    ]);
-    this.modelsLabel.content = styled([
-      [" ", { fg: c.dim }],
-      ["MODELS", { fg: this.focus === "models" ? c.accent : c.muted, bold: this.focus === "models" }],
-      [`  ${loadedCount}/${this.models.length} loaded`, { fg: c.dim }],
-    ]);
+  private addDrawerAction(label: string, id: string, action: () => void): void {
+    const c = this.colors;
+    const button = new TextRenderable(this.renderer, {
+      id: `lmterm-drawer-action-${id}`,
+      content: plainStyled(` ${label} `, { fg: c.muted, bg: c.panel }),
+      width: "auto",
+      height: 1,
+      wrapMode: "none",
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) action();
+      },
+      onMouseOver: () => {
+        button.content = plainStyled(` ${label} `, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
+      },
+      onMouseOut: () => {
+        button.content = plainStyled(` ${label} `, { fg: c.muted, bg: c.panel });
+      },
+    });
+    this.drawerActionsBox.add(button);
+  }
 
-    clearChildren(this.sessionsScroll);
+  private renderDrawer(): void {
+    if (!this.drawerBox || !this.drawerScroll) return;
+    const c = this.colors;
+    const width = this.drawerWidth();
+    this.drawerBox.width = width;
+    this.drawerBox.visible = this.drawerOpen;
+    this.renderDrawerTabs();
+    this.drawerBox.borderColor = this.focus === "input" ? c.border : c.borderFocus;
+    clearChildren(this.drawerScroll);
+    clearChildren(this.drawerActionsBox);
+    if (!this.drawerOpen) return;
+    const inner = Math.max(8, width - 4);
+    if (this.drawerTab === "chats") this.renderChatsDrawer(inner);
+    else if (this.drawerTab === "models") this.renderModelsDrawer(inner);
+    else this.renderSystemDrawer(inner);
+  }
+
+  private renderChatsDrawer(inner: number): void {
+    const c = this.colors;
     if (this.sessions.length === 0) {
-      this.sessionsScroll.add(
+      this.drawerScroll.add(
         new TextRenderable(this.renderer, {
           id: "lmterm-session-empty",
-          content: plainStyled(truncate("  No sessions — Ctrl+N", inner), { fg: c.dim }),
+          content: plainStyled(truncate("  no chats yet", inner), { fg: c.dim }),
           width: "100%",
           height: 1,
           wrapMode: "none",
         }),
       );
     }
-    let selectedSessionRow: TextRenderable | null = null;
+    let selectedRow: TextRenderable | null = null;
     this.sessions.forEach((session, i) => {
-      const selected = i === this.sessionIndex;
+      const selected = i === this.sessionIndex && this.focus === "sessions";
       const active = session.id === this.activeSessionId;
-      const marker = selected ? (this.focus === "sessions" ? "› " : "▸ ") : active ? "• " : "  ";
+      const marker = selected ? "› " : active ? "• " : "  ";
+      const title = session.title || "New chat";
       const rel = ` ${formatRelativeTime(session.updatedAt)}`;
       const titleWidth = Math.max(4, inner - stringWidth(marker) - stringWidth(rel));
-      const text = padEndDisplay(`${marker}${truncate(session.title || "New chat", titleWidth)}${rel}`, inner);
-      let content;
-      if (selected && this.focus === "sessions") {
-        content = plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true });
+      const text = padEndDisplay(`${marker}${truncate(title, titleWidth)}${rel}`, inner);
+      let normal;
+      if (selected) {
+        normal = plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true });
       } else if (active) {
-        content = plainStyled(text, { fg: c.text, bold: true });
+        normal = plainStyled(text, { fg: c.text, bold: true });
       } else {
-        content = styled([
+        normal = styled([
           [marker, { fg: c.dim }],
-          [truncate(session.title || "New chat", titleWidth), { fg: c.muted }],
-          [padEndDisplay(rel, Math.max(0, inner - stringWidth(marker) - stringWidth(truncate(session.title || "New chat", titleWidth)))), { fg: c.dim }],
+          [truncate(title, titleWidth), { fg: c.muted }],
+          [padEndDisplay(rel, Math.max(0, inner - stringWidth(marker) - stringWidth(truncate(title, titleWidth)))), { fg: c.dim }],
         ]);
       }
+      const hovered = plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
       const row = new TextRenderable(this.renderer, {
         id: `lmterm-session-${session.id}`,
-        content,
+        content: normal,
         width: "100%",
         height: 1,
         wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button !== MouseButton.LEFT) return;
+          this.sessionIndex = i;
+          this.switchSession(session.id);
+        },
+        onMouseOver: () => {
+          row.content = hovered;
+        },
+        onMouseOut: () => {
+          row.content = normal;
+        },
       });
-      this.sessionsScroll.add(row);
-      if (selected) selectedSessionRow = row;
+      this.drawerScroll.add(row);
+      if (i === this.sessionIndex) selectedRow = row;
     });
-    if (selectedSessionRow) {
+    if (selectedRow) {
       try {
-        this.sessionsScroll.scrollChildIntoView(selectedSessionRow, { align: "nearest" });
+        this.drawerScroll.scrollChildIntoView(selectedRow, { align: "nearest" });
       } catch {
       }
     }
+    this.addDrawerAction("+ new", "chats-new", () => void this.actionNewSession());
+    this.addDrawerAction("rename", "chats-rename", () => this.promptRenameSession());
+    this.addDrawerAction("delete", "chats-delete", () => this.promptDeleteSession());
+  }
 
-    clearChildren(this.modelsScroll);
+  private renderModelsDrawer(inner: number): void {
+    const c = this.colors;
     if (this.models.length === 0) {
-      this.modelsScroll.add(
+      this.drawerScroll.add(
         new TextRenderable(this.renderer, {
           id: "lmterm-model-empty",
-          content: plainStyled(truncate("  No models — F2 manage", inner), { fg: c.dim }),
+          content: plainStyled(truncate("  no models found", inner), { fg: c.dim }),
           width: "100%",
           height: 1,
           wrapMode: "none",
         }),
       );
     }
-    let selectedModelRow: TextRenderable | null = null;
+    let selectedRow: TextRenderable | null = null;
     this.models.forEach((model, i) => {
-      const selected = i === this.modelIndex;
+      const selected = i === this.modelIndex && this.focus === "models";
       const isCurrent = model.key === this.activeSession.model;
       const loaded = modelLoaded(model);
-      const marker = selected ? (this.focus === "models" ? "› " : "▸ ") : isCurrent ? "• " : "  ";
+      const usable = model.type === "llm";
+      const marker = selected ? "› " : isCurrent ? "• " : "  ";
       const dot = loaded ? "● " : "○ ";
       const suffix = isCurrent ? " *" : "";
       const nameWidth = Math.max(4, inner - stringWidth(marker) - stringWidth(dot) - stringWidth(suffix));
       const name = truncate(model.display_name || model.key, nameWidth);
       const text = padEndDisplay(`${marker}${dot}${name}${suffix}`, inner);
-      let content;
-      if (selected && this.focus === "models") {
-        content = plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true });
+      let normal;
+      if (selected) {
+        normal = plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true });
+      } else if (!usable) {
+        normal = plainStyled(text, { fg: c.dim });
       } else {
         const used = stringWidth(marker) + stringWidth(dot) + stringWidth(name) + stringWidth(suffix);
         const tail = used < inner ? " ".repeat(inner - used) : "";
-        content = styled([
+        normal = styled([
           [marker, { fg: c.dim }],
           [dot, { fg: loaded ? c.success : c.dim }],
           [name, { fg: isCurrent ? c.text : c.muted, bold: isCurrent }],
@@ -1140,44 +1113,41 @@ export class TuiApp {
           [tail, { fg: c.muted }],
         ]);
       }
+      const hovered = plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
       const row = new TextRenderable(this.renderer, {
         id: `lmterm-model-${i}`,
-        content,
+        content: normal,
         width: "100%",
         height: 1,
         wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button !== MouseButton.LEFT) return;
+          this.modelIndex = i;
+          this.assignModel(model.key);
+        },
+        onMouseOver: () => {
+          row.content = hovered;
+        },
+        onMouseOut: () => {
+          row.content = normal;
+        },
       });
-      this.modelsScroll.add(row);
-      if (selected) selectedModelRow = row;
+      this.drawerScroll.add(row);
+      if (i === this.modelIndex) selectedRow = row;
     });
-    if (selectedModelRow) {
+    if (selectedRow) {
       try {
-        this.modelsScroll.scrollChildIntoView(selectedModelRow, { align: "nearest" });
+        this.drawerScroll.scrollChildIntoView(selectedRow, { align: "nearest" });
       } catch {
       }
     }
+    this.addDrawerAction("manage", "models-manage", () => this.openModelManager(this.activeSession.model ?? undefined));
+    this.addDrawerAction("refresh", "models-refresh", () => void this.refreshModels({ announce: true }));
+    this.addDrawerAction("download", "models-download", () => this.promptDownloadModel());
   }
 
-  private async sampleMonitor(): Promise<void> {
-    if (this.disposed || this.monitorBusy) return;
-    this.monitorBusy = true;
-    try {
-      const snapshot = await this.ctx.monitor.sample();
-      if (this.disposed) return;
-      this.snapshot = snapshot;
-      this.renderMonitor();
-      this.updateFooterVitals();
-    } catch {
-    } finally {
-      this.monitorBusy = false;
-    }
-  }
-
-  private renderMonitor(): void {
-    if (!this.monitorBox || !this.monitorText) return;
-    if (!this.monitorVisible) return;
+  private renderSystemDrawer(inner: number): void {
     const c = this.colors;
-    const inner = 22;
     const snap = this.snapshot;
     const parts: ChunkPart[] = [];
     let firstLine = true;
@@ -1188,13 +1158,13 @@ export class TuiApp {
     };
     const header = (text: string) => line([[text, { fg: c.accent, bold: true }]]);
 
-    header("SYSTEM");
+    header("system");
     if (!snap) {
-      line([["Waiting for sample…", { fg: c.dim }]]);
+      line([["waiting for sample…", { fg: c.dim }]]);
     } else {
       const load = snap.loadAverage ? `  L ${snap.loadAverage.map((v) => v.toFixed(1)).join(" ")}` : "";
       line([["CPU   ", { fg: c.dim }], [formatPercent(snap.cpuPercent), { fg: c.text }], [truncate(load, Math.max(0, inner - 10)), { fg: c.dim }]]);
-      line([["RAM   ", { fg: c.dim }], [formatMemoryUsed(snap.memory), { fg: c.text }]]);
+      line([["RAM   ", { fg: c.dim }], [truncate(formatMemoryUsed(snap.memory), Math.max(0, inner - 6)), { fg: c.text }]]);
       const gpu = snap.gpus[0];
       if (gpu) {
         const vram =
@@ -1202,7 +1172,7 @@ export class TuiApp {
             ? `${formatBytes(gpu.vramUsedBytes, 1)}/${formatBytes(gpu.vramTotalBytes, 1)}`
             : "—";
         const temp = gpu.temperatureC !== null ? ` ${Math.round(gpu.temperatureC)}°C` : "";
-        line([["GPU0  ", { fg: c.dim }], [formatPercent(gpu.utilizationPercent), { fg: c.text }], [` ${vram}${temp}`, { fg: c.text }]]);
+        line([["GPU0  ", { fg: c.dim }], [formatPercent(gpu.utilizationPercent), { fg: c.text }], [truncate(` ${vram}${temp}`, Math.max(0, inner - 10)), { fg: c.text }]]);
         line([[`      ${truncate(gpu.name, Math.max(0, inner - 6))}`, { fg: c.muted }]]);
       } else {
         line([["GPU   ", { fg: c.dim }], ["not detected", { fg: c.dim }]]);
@@ -1210,7 +1180,7 @@ export class TuiApp {
       line([["APP   ", { fg: c.dim }], [`${formatBytes(snap.ownRssBytes, 0)} RSS`, { fg: c.text }]]);
     }
 
-    header("LM STUDIO");
+    header("lm studio");
     line([
       [this.online ? "● online" : "○ offline", { fg: this.online ? c.success : c.error, bold: true }],
       [`  ${this.models.filter((m) => modelLoaded(m)).length}/${this.models.length} loaded`, { fg: c.dim }],
@@ -1222,10 +1192,37 @@ export class TuiApp {
       line([[truncate(this.ctx.settings.endpoint, inner), { fg: c.muted }]]);
     }
     const session = this.activeSession;
-    line([["Session ", { fg: c.dim }], [truncate(session.title || "New chat", Math.max(0, inner - 8)), { fg: c.text }]]);
-    line([["Model   ", { fg: c.dim }], [truncate(session.model ?? "auto", Math.max(0, inner - 8)), { fg: session.model ? c.text : c.muted }]]);
+    line([["session ", { fg: c.dim }], [truncate(session.title || "New chat", Math.max(0, inner - 8)), { fg: c.text }]]);
+    line([["model   ", { fg: c.dim }], [truncate(session.model ?? "auto", Math.max(0, inner - 8)), { fg: session.model ? c.text : c.muted }]]);
 
-    this.monitorText.content = styled(parts);
+    this.drawerScroll.add(
+      new TextRenderable(this.renderer, {
+        id: "lmterm-drawer-system",
+        content: styled(parts),
+        width: "100%",
+        height: "auto",
+        wrapMode: "none",
+      }),
+    );
+    this.addDrawerAction("refresh", "system-refresh", () => void this.sampleMonitor());
+  }
+
+  private async sampleMonitor(): Promise<void> {
+    if (this.disposed || this.monitorBusy) return;
+    this.monitorBusy = true;
+    try {
+      const snapshot = await this.ctx.monitor.sample();
+      if (this.disposed) return;
+      this.snapshot = snapshot;
+      this.renderMonitor();
+    } catch {
+    } finally {
+      this.monitorBusy = false;
+    }
+  }
+
+  private renderMonitor(): void {
+    if (this.drawerOpen && this.drawerTab === "system") this.renderDrawer();
   }
 
   private createMarkdown(id: string, content: string, streaming: boolean, fg: string): MarkdownRenderable {
@@ -1477,78 +1474,35 @@ export class TuiApp {
       return;
     }
     const name = key.name;
-    const ctrl = key.ctrl && !key.meta;
     const plain = !key.ctrl && !key.meta;
 
-    if (ctrl && name === "c") {
+    if (key.ctrl && !key.meta && name === "c") {
       key.preventDefault();
       this.handleCtrlC();
       return;
     }
-    if (ctrl && name === "n") {
-      key.preventDefault();
-      void this.actionNewSession();
-      return;
-    }
-    if (ctrl && name === "p") {
-      key.preventDefault();
-      this.openModelPicker();
-      return;
-    }
-    if (ctrl && name === "f") {
-      key.preventDefault();
-      this.openSearchModal();
-      return;
-    }
-    if (ctrl && name === "r") {
-      key.preventDefault();
-      void this.refreshModels({ announce: true });
-      return;
-    }
-    if (ctrl && name === "e") {
-      key.preventDefault();
-      this.actionEditLast();
-      return;
-    }
-    if (name === "f1") {
-      key.preventDefault();
-      this.openHelpModal();
-      return;
-    }
-    if (name === "f2") {
-      key.preventDefault();
-      this.openModelManager();
-      return;
-    }
-    if (name === "f3") {
-      key.preventDefault();
-      this.openPresetsModal();
-      return;
-    }
-    if (name === "f4") {
-      key.preventDefault();
-      this.openParamsModal();
-      return;
-    }
-    if (name === "f5") {
-      key.preventDefault();
-      this.actionRegenerate();
-      return;
-    }
-    if (name === "f6") {
-      key.preventDefault();
-      this.openMcpModal();
-      return;
-    }
-    if (name === "f7") {
-      key.preventDefault();
-      this.openExportModal();
-      return;
-    }
-    if (name === "f8") {
-      key.preventDefault();
-      this.actionCopyLast();
-      return;
+    const actions: Array<[keyof TuiKeybindings, () => void]> = [
+      ["newSession", () => void this.actionNewSession()],
+      ["modelPicker", () => this.openModelPicker()],
+      ["search", () => this.openSearchModal()],
+      ["refresh", () => void this.refreshModels({ announce: true })],
+      ["editLast", () => this.actionEditLast()],
+      ["help", () => this.openHelpModal()],
+      ["modelManager", () => this.openModelManager()],
+      ["presets", () => this.openPresetsModal()],
+      ["params", () => this.openParamsModal()],
+      ["regenerate", () => this.actionRegenerate()],
+      ["mcp", () => this.openMcpModal()],
+      ["export", () => this.openExportModal()],
+      ["copyLast", () => this.actionCopyLast()],
+      ["settings", () => this.openSettingsModal()],
+    ];
+    for (const [action, run] of actions) {
+      if (keyMatchesBinding(key, this.ctx.config.tui.keybindings[action])) {
+        key.preventDefault();
+        run();
+        return;
+      }
     }
     if (this.slashOpen && this.focus === "input" && !this.modal.isOpen) {
       if (name === "up" || name === "down") {
@@ -1628,6 +1582,16 @@ export class TuiApp {
       }
       return;
     }
+    if (this.focus === "system") {
+      if (name === "up" || (plain && name === "k")) {
+        key.preventDefault();
+        this.drawerScroll?.scrollBy(-1);
+      } else if (name === "down" || (plain && name === "j")) {
+        key.preventDefault();
+        this.drawerScroll?.scrollBy(1);
+      }
+      return;
+    }
   }
 
   private handleCtrlC(): void {
@@ -1670,13 +1634,13 @@ export class TuiApp {
   private moveSessionSelection(delta: number): void {
     if (this.sessions.length === 0) return;
     this.sessionIndex = clamp(this.sessionIndex + delta, 0, this.sessions.length - 1);
-    this.renderSidebar();
+    this.renderDrawer();
   }
 
   private moveModelSelection(delta: number): void {
     if (this.models.length === 0) return;
     this.modelIndex = clamp(this.modelIndex + delta, 0, this.models.length - 1);
-    this.renderSidebar();
+    this.renderDrawer();
   }
 
   private openSelectedSession(): void {
@@ -1696,8 +1660,8 @@ export class TuiApp {
       "CHAT",
       "  Enter              Send the message",
       "  Shift+Enter        Insert a newline",
-      "  Ctrl+E             Edit the last user message",
-      "  F5                 Regenerate the last response",
+      `  ${this.shortcutLabel("editLast")}             Edit the last user message`,
+      `  ${this.shortcutLabel("regenerate")}                 Regenerate the last response`,
       "  Esc                Cancel generation, leave edit mode, or return focus to the input",
       "  Ctrl+C             Cancel generation; press twice within 2s to quit",
       "  /                  Slash commands: opens a palette; ↑/↓ select, Tab complete, Enter run",
@@ -1706,34 +1670,38 @@ export class TuiApp {
       "  /help /new /model [name] /models /load [model] /unload [model]",
       "  /download [model] /preset [name] /params /param <name> [value]",
       "  /system [prompt] /reasoning <mode> /status /sessions /search [query]",
-      "  /rename [title] /delete /export [path] /copy /mcp /refresh /quit",
+      "  /rename [title] /delete /export [path] /copy /mcp /settings /refresh /quit",
       "  /server status | /server start | /server stop",
       "",
-      "PANELS AND NAVIGATION",
-      "  Tab / Shift+Tab    Cycle focus: input → sessions → models",
-      "  ↑ / ↓ or j / k     Move in the focused sidebar list",
-      "  PgUp / PgDn        Scroll the transcript",
-      "  Ctrl+N             New session",
-      "  Ctrl+F             Search sessions (titles and message text)",
-      "  Ctrl+R             Refresh models and connection status",
-      "  F1                 This help",
-      "  F2                 Model manager: load, unload, download",
-      "  F3                 Presets: apply, create, overwrite, delete, export, import",
-      "  F4                 Generation parameters and system prompt",
-      "  F5                 Regenerate the last response",
-      "  F6                 MCP servers for this session",
-      "  F7                 Export this session as Markdown",
-      "  F8                 Copy the last assistant message (OSC 52 clipboard)",
+      "NAVIGATION",
+      "  Tab / Shift+Tab    Cycle focus: input → chats → models (opens the right drawer)",
+      "  Header buttons     + new, chats, models, settings, menu (mouse clickable)",
+      "  ↑ / ↓ or j / k     Move in the open drawer list",
+      "  PgUp / PgDn        Scroll the transcript · mouse wheel scrolls chats and system too",
+      `  ${this.shortcutLabel("newSession")}          New session`,
+      `  ${this.shortcutLabel("search")}          Search sessions (titles and message text)`,
+      `  ${this.shortcutLabel("refresh")}          Refresh models and connection status`,
+      `  ${this.shortcutLabel("help")}                 This help`,
+      `  ${this.shortcutLabel("modelManager")}                 Model manager: load, unload, download`,
+      `  ${this.shortcutLabel("presets")}                 Presets: apply, create, overwrite, delete, export, import`,
+      `  ${this.shortcutLabel("params")}                 Generation parameters and system prompt`,
+      `  ${this.shortcutLabel("regenerate")}                 Regenerate the last response`,
+      `  ${this.shortcutLabel("mcp")}                 MCP servers for this session`,
+      `  ${this.shortcutLabel("export")}                 Export this session as Markdown`,
+      `  ${this.shortcutLabel("copyLast")}                 Copy the last assistant message (OSC 52 clipboard)`,
+      `  ${this.shortcutLabel("settings")}                 Open settings`,
       "",
-      "SESSIONS PANEL",
+      "CHATS DRAWER",
       "  Enter open · r rename · d delete · n new",
       "",
-      "MODELS PANEL",
-      "  Enter use the highlighted model for this session · F2 manage models",
+      "MODELS DRAWER",
+      `  Click or Enter use the highlighted model for this session · ${this.shortcutLabel("modelManager")} manage models`,
       "",
       "MODEL MANAGER",
       "  Enter load (unloaded) or unload (loaded) · d download a model · r refresh",
-      "  Loading an unloaded model asks for context length and supported options.",
+      "  Loading an unloaded model opens one page with all supported load settings.",
+      "  Use ↑/↓ or click a row, ←/→ or click a toggle, and click Load Model or press Enter.",
+      "  CPU Thread Pool Size is shown for reference; LM Studio's API and lms CLI do not expose it.",
       "  GPU offload is applied with the official lms CLI (--gpu), because LM Studio's REST API has no offload field.",
       "  Flash attention, KV cache offload, eval batch size and num experts are only offered when supported by the model.",
       "",
@@ -1898,7 +1866,8 @@ export class TuiApp {
           this.textarea.setText("");
           this.closeSlashPalette();
           this.loadActiveSession();
-          this.focus = this.sidebarVisible ? "sessions" : "input";
+          this.focus = "input";
+          this.drawerOpen = false;
         }
         this.updateChrome();
         this.updateFocus();
@@ -2016,7 +1985,8 @@ export class TuiApp {
           throw new Error(`Preset not found: ${args}`);
         },
       },
-      { name: "params", aliases: ["settings"], description: "Edit generation parameters for this session", run: () => this.openParamsModal() },
+      { name: "params", description: "Edit generation parameters for this session", run: () => this.openParamsModal() },
+      { name: "settings", description: "Open interface, appearance and keybinding settings", run: () => this.openSettingsModal() },
       {
         name: "system", args: "[prompt]", description: "Show editor or set the session system prompt",
         run: (args) => {
@@ -2282,7 +2252,6 @@ export class TuiApp {
     const index = this.sessions.findIndex((session) => session.id === updated.id);
     if (index >= 0) this.sessions[index] = updated;
     this.updateChrome();
-    this.renderSidebar();
     this.notify(`Renamed session to “${updated.title}”.`, "success");
   }
 
@@ -2350,7 +2319,6 @@ export class TuiApp {
     };
     this.rebuildTranscript(true);
     this.updateStatus();
-    this.updateFooter();
     try {
       await this.ctx.chat.send({
         sessionId,
@@ -2418,8 +2386,6 @@ export class TuiApp {
       this.headerDetail = "";
       this.syncModelIndexToSession();
       this.updateChrome();
-      this.renderSidebar();
-      this.renderMonitor();
       if (opts.announce) {
         this.notify(`Connected to LM Studio — ${list.length} model${list.length === 1 ? "" : "s"} available.`, "success", 3000);
       } else if (wasOffline) {
@@ -2431,7 +2397,6 @@ export class TuiApp {
       this.online = false;
       this.headerDetail = errorMessage(err);
       this.updateChrome();
-      this.renderMonitor();
       if (opts.announce) {
         this.notify(`Cannot refresh models: ${errorMessage(err)}`, "error", 9000);
       } else if (wasOnline) {
@@ -2488,7 +2453,7 @@ export class TuiApp {
     const selectedIndex = Math.max(0, items.findIndex((i) => i.id === current));
     this.openListModal({
       title: "Select chat model",
-      subtitle: this.online ? "Used for this session; an unloaded model loads on the next message" : "LM Studio is offline — press Ctrl+R to retry",
+      subtitle: this.online ? "Used for this session; an unloaded model loads on the next message" : `LM Studio is offline — press ${this.shortcutLabel("refresh")} to retry`,
       items,
       selectedIndex,
       maxVisible: 12,
@@ -2781,6 +2746,322 @@ export class TuiApp {
     });
   }
 
+  private savePreferences(config: AppConfig, label: string, restartRequired = false): void {
+    try {
+      writeConfigFile(this.ctx.paths, config);
+      this.ctx.config = config;
+      this.updateChrome();
+      this.notify(`${label} saved${restartRequired ? ". Restart lmterm to apply it" : ""}.`, "success", 6000);
+    } catch (err) {
+      this.notify(errorMessage(err), "error", 8000);
+    }
+  }
+
+  private openSettingsModal(): void {
+    this.openListModal({
+      title: "Settings",
+      subtitle: `Saved in ${this.ctx.paths.configFile}`,
+      items: [
+        { id: "appearance", label: "Appearance", hint: `theme: ${this.ctx.config.theme}` },
+        { id: "interface", label: "Interface", hint: "mouse, system drawer and drawer width" },
+        { id: "keybindings", label: "Keyboard shortcuts", hint: "change or reset keys" },
+        { id: "config", label: "Config file location", hint: this.ctx.paths.configFile },
+      ],
+      maxVisible: 8,
+      help: "Click or Enter to open · Esc close",
+      onSelect: (item) => {
+        if (item.id === "appearance") this.openAppearanceSettings();
+        else if (item.id === "interface") this.openInterfaceSettings();
+        else if (item.id === "keybindings") this.openKeybindingsSettings();
+        else this.openTextModal({ title: "Configuration file", body: this.ctx.paths.configFile });
+      },
+    });
+  }
+
+  private openInterfaceSettings(): void {
+    const tui = this.ctx.config.tui;
+    this.openListModal({
+      title: "Interface settings",
+      subtitle: "Select an item to toggle or edit it",
+      items: [
+        { id: "mouse", label: "Mouse support", hint: tui.mouse ? "on · restart required" : "off · restart required" },
+        { id: "monitorPanel", label: "System monitor panel", hint: tui.monitorPanel ? "on" : "off" },
+        { id: "showReasoning", label: "Show reasoning", hint: tui.showReasoning ? "on" : "off" },
+        { id: "showToolCalls", label: "Show tool calls", hint: tui.showToolCalls ? "on" : "off" },
+        { id: "sidebarWidth", label: "Drawer width", hint: String(tui.sidebarWidth) },
+      ],
+      maxVisible: 8,
+      help: "Click or Enter to change · Esc back",
+      onSelect: (item) => {
+        if (item.id === "sidebarWidth") {
+          this.openInputModal({
+            title: "Drawer width",
+            label: "Choose a width between 36 and 48 columns.",
+            initialValue: String(this.ctx.config.tui.sidebarWidth),
+            help: "Enter save · Esc cancel",
+            validate: (value) => {
+              const width = Number(value.trim());
+              return Number.isInteger(width) && width >= 36 && width <= 48 ? null : "Enter a whole number from 36 to 48.";
+            },
+            onSubmit: (value) => {
+              const next = structuredClone(this.ctx.config);
+              next.tui.sidebarWidth = Number(value.trim());
+              this.savePreferences(next, "Drawer width");
+              this.applyResponsiveLayout();
+              this.updateFocus();
+              this.openInterfaceSettings();
+            },
+            onCancel: () => this.openInterfaceSettings(),
+          });
+          return;
+        }
+        const next = structuredClone(this.ctx.config);
+        const field = item.id as "mouse" | "monitorPanel" | "showReasoning" | "showToolCalls";
+        next.tui[field] = !next.tui[field];
+        this.savePreferences(next, item.label, field === "mouse");
+        if (field === "monitorPanel") {
+          this.applyResponsiveLayout();
+          this.renderMonitor();
+        } else if (field === "showReasoning" || field === "showToolCalls") {
+          this.rebuildTranscript(true);
+        }
+        this.openInterfaceSettings();
+      },
+    });
+  }
+
+  private openKeybindingsSettings(): void {
+    const items: ModalItem[] = KEYBINDING_LABELS.map(([action, label]) => ({
+      id: action,
+      label,
+      hint: this.shortcutLabel(action),
+    }));
+    items.push({ id: "reset", label: "Reset all shortcuts", hint: "restore defaults" });
+    this.openListModal({
+      title: "Keyboard shortcuts",
+      subtitle: "Choose a shortcut to edit it",
+      items,
+      maxVisible: 10,
+      help: "Click or Enter to edit · Esc back",
+      onSelect: (item) => item.id === "reset" ? this.confirmResetKeybindings() : this.promptEditKeybinding(item.id as keyof TuiKeybindings),
+    });
+  }
+
+  private shortcutLabel(action: keyof TuiKeybindings): string {
+    return this.ctx.config.tui.keybindings[action].toUpperCase();
+  }
+
+  private promptEditKeybinding(action: keyof TuiKeybindings): void {
+    const label = KEYBINDING_LABELS.find(([id]) => id === action)?.[1] ?? action;
+    this.openInputModal({
+      title: `Shortcut for ${label}`,
+      label: "Use an F-key or a letter/number with a modifier (example: ctrl+shift+h or F10).",
+      initialValue: this.ctx.config.tui.keybindings[action],
+      placeholder: "ctrl+shift+h",
+      help: "Enter save · Esc cancel",
+      validate: (value) => {
+        let normalized: string;
+        try {
+          normalized = normalizeKeybinding(value);
+        } catch (err) {
+          return errorMessage(err);
+        }
+        const duplicate = Object.entries(this.ctx.config.tui.keybindings).find(([other, binding]) => other !== action && binding === normalized);
+        return duplicate ? `Already assigned to ${KEYBINDING_LABELS.find(([id]) => id === duplicate[0])?.[1] ?? duplicate[0]}.` : null;
+      },
+      onSubmit: (value) => {
+        const next = structuredClone(this.ctx.config);
+        next.tui.keybindings[action] = normalizeKeybinding(value);
+        this.savePreferences(next, `${label} shortcut`);
+        this.openKeybindingsSettings();
+      },
+      onCancel: () => this.openKeybindingsSettings(),
+    });
+  }
+
+  private confirmResetKeybindings(): void {
+    this.openConfirmModal({
+      title: "Reset keyboard shortcuts",
+      message: "Restore all keyboard shortcuts to their defaults?",
+      confirmLabel: "Reset",
+      onConfirm: () => {
+        const next = structuredClone(this.ctx.config);
+        next.tui.keybindings = { ...DEFAULT_TUI_KEYBINDINGS };
+        this.savePreferences(next, "Keyboard shortcuts");
+        this.openKeybindingsSettings();
+      },
+      onCancel: () => this.openKeybindingsSettings(),
+    });
+  }
+
+  private openAppearanceSettings(): void {
+    this.openListModal({
+      title: "Appearance",
+      subtitle: `Active theme: ${this.ctx.config.theme}`,
+      items: [
+        { id: "choose", label: "Choose a theme", hint: "rosewood, graphite or a custom theme" },
+        { id: "create", label: "Create a custom theme", hint: "copy a theme, then edit its colors" },
+        { id: "edit", label: "Edit custom theme colors", hint: `${Object.keys(this.ctx.config.customThemes).length} custom themes` },
+      ],
+      maxVisible: 8,
+      help: "Click or Enter · Esc back",
+      onSelect: (item) => {
+        if (item.id === "choose") this.openThemePicker();
+        else if (item.id === "create") this.promptCreateTheme();
+        else this.openCustomThemePicker();
+      },
+    });
+  }
+
+  private openThemePicker(): void {
+    const items: ModalItem[] = [
+      { id: "rosewood", label: "Rosewood", hint: "black, warm white and dusty red" },
+      { id: "graphite", label: "Graphite", hint: "charcoal, silver and red" },
+      ...Object.keys(this.ctx.config.customThemes).map((name) => ({ id: `custom:${name}`, label: name, hint: "custom theme" })),
+    ];
+    this.openListModal({
+      title: "Choose a theme",
+      items,
+      selectedIndex: Math.max(0, items.findIndex((item) => item.id === this.ctx.config.theme || item.id === `custom:${this.ctx.config.theme}`)),
+      maxVisible: 10,
+      help: "Click or Enter to select · Esc back",
+      onSelect: (item) => {
+        const next = structuredClone(this.ctx.config);
+        next.theme = item.id.startsWith("custom:") ? item.id.slice(7) : item.id;
+        this.savePreferences(next, `Theme ${next.theme}`, true);
+        this.openAppearanceSettings();
+      },
+      onClose: () => this.openAppearanceSettings(),
+    });
+  }
+
+  private promptCreateTheme(): void {
+    this.openInputModal({
+      title: "Create a custom theme",
+      label: "Enter a short name using letters, numbers, dashes or underscores.",
+      placeholder: "my-theme",
+      help: "Enter create · Esc cancel",
+      validate: (value) => {
+        const name = value.trim();
+        if (!/^[a-zA-Z0-9_-]{1,32}$/.test(name)) return "Use 1–32 letters, numbers, dashes or underscores.";
+        if (["rosewood", "graphite"].includes(name.toLowerCase())) return "That name is reserved for a built-in theme.";
+        return this.ctx.config.customThemes[name] ? "A theme with that name already exists." : null;
+      },
+      onSubmit: (value) => {
+        const name = value.trim();
+        const next = structuredClone(this.ctx.config);
+        next.customThemes[name] = { ...resolveTheme(next).colors };
+        next.theme = name;
+        this.savePreferences(next, `Theme ${name}`, true);
+        this.openCustomThemeSettings(name);
+      },
+      onCancel: () => this.openAppearanceSettings(),
+    });
+  }
+
+  private openCustomThemePicker(): void {
+    const names = Object.keys(this.ctx.config.customThemes);
+    this.openListModal({
+      title: "Custom themes",
+      items: names.map((name) => ({ id: name, label: name, hint: name === this.ctx.config.theme ? "active" : "click to edit" })),
+      maxVisible: 10,
+      emptyText: "No custom themes yet. Choose Create a custom theme first.",
+      help: "Click or Enter to edit · d delete · Esc back",
+      onSelect: (item) => this.openCustomThemeSettings(item.id),
+      onKey: (key, item) => {
+        if (key.name === "d" && item) {
+          this.openConfirmModal({
+            title: `Delete theme ${item.label}`,
+            message: `Remove the custom theme “${item.label}”?`,
+            confirmLabel: "Delete",
+            danger: true,
+            onConfirm: () => {
+              const next = structuredClone(this.ctx.config);
+              delete next.customThemes[item.id];
+              if (next.theme === item.id) next.theme = "rosewood";
+              this.savePreferences(next, `Theme ${item.label}`, true);
+              this.openAppearanceSettings();
+            },
+            onCancel: () => this.openCustomThemePicker(),
+          });
+        }
+      },
+      onClose: () => this.openAppearanceSettings(),
+    });
+  }
+
+  private openCustomThemeSettings(name: string): void {
+    const colors = this.ctx.config.customThemes[name];
+    if (!colors) return this.openCustomThemePicker();
+    const items = (Object.keys(ROSEWOOD_THEME) as Array<keyof ThemeColors>).map((role) => ({
+      id: role,
+      label: role.replace(/[A-Z]/g, (letter) => ` ${letter.toLowerCase()}`),
+      hint: colors[role],
+    }));
+    this.openListModal({
+      title: `Colors · ${name}`,
+      subtitle: name === this.ctx.config.theme ? "Active theme · restart to preview changes" : "Changes are saved to the custom config",
+      items,
+      maxVisible: 12,
+      help: "Click or Enter to edit · Esc back",
+      onSelect: (item) => this.promptEditThemeColor(name, item.id as keyof ThemeColors),
+      onClose: () => this.openCustomThemePicker(),
+    });
+  }
+
+  private promptEditThemeColor(name: string, role: keyof ThemeColors): void {
+    const current = this.ctx.config.customThemes[name]?.[role];
+    if (!current) return this.openCustomThemePicker();
+    this.openInputModal({
+      title: `Edit ${role} · ${name}`,
+      label: "Enter a six-digit hex color (example: #c97b8b).",
+      initialValue: current,
+      placeholder: "#c97b8b",
+      help: "Enter save · Esc cancel",
+      validate: (value) => /^#[0-9a-f]{6}$/i.test(value.trim()) ? null : "Enter a color in #RRGGBB format.",
+      onSubmit: (value) => {
+        const next = structuredClone(this.ctx.config);
+        next.customThemes[name] = { ...next.customThemes[name]!, [role]: value.trim() };
+        this.savePreferences(next, `${name} · ${role}`, next.theme === name);
+        this.openCustomThemeSettings(name);
+      },
+      onCancel: () => this.openCustomThemeSettings(name),
+    });
+  }
+
+  private openCommandMenu(): void {
+    const commands = this.slashCommands();
+    this.openListModal({
+      title: "Commands",
+      subtitle: "Choose an action or type / in the chat box",
+      items: commands.map((command) => ({
+        id: command.name,
+        label: `/${command.name}${command.args ? ` ${command.args}` : ""}`,
+        hint: command.description,
+      })),
+      maxVisible: 12,
+      emptyText: "No commands available.",
+      help: "Click or Enter to run · Esc close",
+      onSelect: async (item) => {
+        const command = commands.find((candidate) => candidate.name === item.id);
+        if (!command) return;
+        if (command.args?.startsWith("<")) {
+          this.openInputModal({
+            title: `/${command.name}`,
+            label: command.args,
+            placeholder: command.args,
+            help: "Enter run · Esc cancel",
+            validate: (value) => value.trim() ? null : "Enter a value for this command.",
+            onSubmit: (value) => void this.executeSlashInput(`/${command.name} ${value.trim()}`),
+            onCancel: () => this.openCommandMenu(),
+          });
+          return;
+        }
+        await command.run("");
+      },
+    });
+  }
+
   private openParamsModal(): void {
     const items = this.paramItems();
     this.lastParamIndex = clamp(this.lastParamIndex, 0, items.length - 1);
@@ -2986,218 +3267,201 @@ export class TuiApp {
     this.startLoadFlow(model);
   }
 
-  private startLoadFlow(model: ModelInfo, draft: LoadFlowDraft = {}, stage: LoadFlowStage = "context"): void {
+  private loadFormFields(model: ModelInfo, draft: LoadFlowDraft): FormField[] {
     const caps = this.ctx.models.capabilities(model);
-    const title = `Load ${model.display_name || model.key}`;
-    const backToManager = () => this.openModelManager(model.key);
-    const nextAfterContext: LoadFlowStage = caps.gpuOffloadViaLms ? "method" : caps.llamaLoadOptions ? "eval" : "confirm";
-    const nextAfterApiMethod: LoadFlowStage = caps.llamaLoadOptions ? "eval" : "confirm";
-
-    if (stage === "context") {
-      const maxCtx = model.max_context_length;
-      this.openInputModal({
-        title,
-        label: `Context length${maxCtx ? ` (maximum ${maxCtx})` : ""} — leave empty for the model default.`,
-        initialValue: draft.contextLength !== undefined ? String(draft.contextLength) : "",
-        placeholder: maxCtx ? String(maxCtx) : "default",
-        help: "Enter continue · Esc cancel",
-        validate: (value) => {
-          const raw = value.trim();
-          if (!raw) return null;
-          const n = Number(raw);
-          if (!Number.isInteger(n) || n < 1) return "Context length must be a positive integer.";
-          if (maxCtx && n > maxCtx) return `Maximum context length for this model is ${maxCtx}.`;
-          return null;
-        },
-        onSubmit: (value) => {
-          const raw = value.trim();
-          const next: LoadFlowDraft = { ...draft };
-          if (raw) next.contextLength = Number(raw);
-          else delete next.contextLength;
-          this.startLoadFlow(model, next, nextAfterContext);
-        },
-        onCancel: backToManager,
-      });
-      return;
-    }
-
-    if (stage === "method") {
-      const items: ModalItem[] = [
-        { id: "api", label: "LM Studio REST API", hint: caps.llamaLoadOptions ? "load options below" : "context length only" },
-        { id: "lms", label: "Official lms CLI with GPU offload", hint: "runs `lms load --gpu <value>`" },
-      ];
-      this.openListModal({
-        title,
-        subtitle: "Choose how to load this model",
-        items,
-        selectedIndex: draft.gpuOffload !== undefined ? 1 : 0,
-        maxVisible: items.length,
-        help: "Enter choose · Esc cancel",
-        onSelect: (item) => {
-          if (item.id === "lms") {
-            this.startLoadFlow(model, draft, "gpu");
-          } else {
-            const next: LoadFlowDraft = { ...draft };
-            delete next.gpuOffload;
-            this.startLoadFlow(model, next, nextAfterApiMethod);
-          }
-        },
-        onClose: backToManager,
-      });
-      return;
-    }
-
-    if (stage === "gpu") {
-      this.openInputModal({
-        title,
-        label: "GPU offload for `lms load --gpu`: off, max, or a number between 0 and 1.",
-        initialValue: draft.gpuOffload ?? "max",
-        placeholder: "max",
-        help: "Enter continue · Esc cancel",
-        validate: (value) => {
-          const raw = value.trim().toLowerCase();
-          if (!raw) return 'Enter "off", "max", or a number between 0 and 1.';
-          if (raw === "off" || raw === "max") return null;
-          const n = Number(raw);
-          if (!Number.isFinite(n) || n < 0 || n > 1) return 'GPU offload must be "off", "max", or a number between 0 and 1.';
-          return null;
-        },
-        onSubmit: (value) => {
-          this.startLoadFlow(model, { ...draft, gpuOffload: value.trim().toLowerCase() }, "confirm");
-        },
-        onCancel: backToManager,
-      });
-      return;
-    }
-
-    if (stage === "eval") {
-      this.openInputModal({
-        title,
-        label: "Evaluation batch size — leave empty for the model default.",
-        initialValue: draft.evalBatchSize !== undefined ? String(draft.evalBatchSize) : "",
+    const fields: FormField[] = [
+      { id: "section-model", kind: "heading", label: "Model settings" },
+      {
+        id: "context_length",
+        label: "Context Length",
+        kind: "text",
+        value: draft.contextLength !== undefined ? String(draft.contextLength) : "",
+        placeholder: model.max_context_length ? `default (max ${model.max_context_length})` : "default",
+      },
+      {
+        id: "cpu_thread_pool",
+        label: "CPU Thread Pool Size",
+        kind: "info",
+        disabled: true,
+        value: "auto",
+        hint: "set in LM Studio desktop; not in its API",
+      },
+    ];
+    if (caps.llamaLoadOptions) {
+      fields.push({
+        id: "eval_batch_size",
+        label: "Evaluation Batch Size",
+        kind: "text",
+        value: draft.evalBatchSize !== undefined ? String(draft.evalBatchSize) : "",
         placeholder: "default",
-        help: "Enter continue · Esc cancel",
-        validate: (value) => {
-          const raw = value.trim();
-          if (!raw) return null;
-          const n = Number(raw);
-          return Number.isInteger(n) && n >= 1 ? null : "Evaluation batch size must be a positive integer.";
-        },
-        onSubmit: (value) => {
-          const raw = value.trim();
-          const next: LoadFlowDraft = { ...draft };
-          if (raw) next.evalBatchSize = Number(raw);
-          else delete next.evalBatchSize;
-          this.startLoadFlow(model, next, "flash");
-        },
-        onCancel: backToManager,
       });
-      return;
     }
-
-    if (stage === "flash") {
-      this.openInputModal({
-        title,
-        label: "Flash Attention: on, off, or empty for the model default.",
-        initialValue: draft.flashAttention === undefined ? "" : draft.flashAttention ? "on" : "off",
+    fields.push({
+      id: "max_parallel",
+      label: "Max Concurrent Predictions",
+      kind: "text",
+      value: draft.maxParallelPredictions !== undefined ? String(draft.maxParallelPredictions) : "",
+      placeholder: "default",
+    });
+    if (caps.llamaLoadOptions) {
+      fields.push({
+        id: "flash_attention",
+        label: "Flash Attention",
+        kind: "choice",
+        choices: [
+          { value: "auto", label: "auto" },
+          { value: "on", label: "on" },
+          { value: "off", label: "off" },
+        ],
+        value: draft.flashAttention === undefined ? "auto" : draft.flashAttention ? "on" : "off",
+        hint: "click to change",
+      });
+      fields.push({
+        id: "kv_cache_gpu",
+        label: "Offload KV Cache to GPU",
+        kind: "choice",
+        choices: ["auto", "on", "off"],
+        value: draft.offloadKvCacheToGpu === undefined ? "auto" : draft.offloadKvCacheToGpu ? "on" : "off",
+      });
+    }
+    if (caps.numExperts) {
+      fields.push({
+        id: "num_experts",
+        label: "Number of Experts",
+        kind: "text",
+        value: draft.numExperts !== undefined ? String(draft.numExperts) : "",
         placeholder: "default",
-        help: "Enter continue · Esc cancel",
-        validate: (value) => (parseTriState(value) === "invalid" ? "Enter on, off, or leave empty for the model default." : null),
-        onSubmit: (value) => {
-          const parsed = parseTriState(value);
-          const next: LoadFlowDraft = { ...draft };
-          if (parsed === undefined) delete next.flashAttention;
-          else if (parsed !== "invalid") next.flashAttention = parsed;
-          this.startLoadFlow(model, next, "kv");
-        },
-        onCancel: backToManager,
       });
-      return;
     }
-
-    if (stage === "kv") {
-      this.openInputModal({
-        title,
-        label: "Offload KV cache to GPU: on, off, or empty for the model default.",
-        initialValue: draft.offloadKvCacheToGpu === undefined ? "" : draft.offloadKvCacheToGpu ? "on" : "off",
-        placeholder: "default",
-        help: "Enter continue · Esc cancel",
-        validate: (value) => (parseTriState(value) === "invalid" ? "Enter on, off, or leave empty for the model default." : null),
-        onSubmit: (value) => {
-          const parsed = parseTriState(value);
-          const next: LoadFlowDraft = { ...draft };
-          if (parsed === undefined) delete next.offloadKvCacheToGpu;
-          else if (parsed !== "invalid") next.offloadKvCacheToGpu = parsed;
-          this.startLoadFlow(model, next, caps.numExperts ? "experts" : "confirm");
-        },
-        onCancel: backToManager,
+    fields.push({ id: "section-runtime", kind: "heading", label: "Runtime" });
+    fields.push({
+      id: "ttl_seconds",
+      label: "TTL Seconds",
+      kind: "text",
+      value: draft.ttlSeconds !== undefined ? String(draft.ttlSeconds) : "",
+      placeholder: "default",
+    });
+    if (caps.gpuOffloadViaLms) {
+      fields.push({
+        id: "load_method",
+        label: "Load Method",
+        kind: "choice",
+        choices: [
+          { value: "api", label: "LM Studio API" },
+          { value: "lms", label: "lms CLI + GPU" },
+        ],
+        value: draft.gpuOffload !== undefined ? "lms" : "api",
+        hint: "api = REST, lms = GPU offload",
       });
-      return;
-    }
-
-    if (stage === "experts") {
-      this.openInputModal({
-        title,
-        label: "Number of experts to use (Mixture-of-Experts model) — leave empty for the model default.",
-        initialValue: draft.numExperts !== undefined ? String(draft.numExperts) : "",
-        placeholder: "default",
-        help: "Enter continue · Esc cancel",
-        validate: (value) => {
-          const raw = value.trim();
-          if (!raw) return null;
-          const n = Number(raw);
-          return Number.isInteger(n) && n >= 1 ? null : "Number of experts must be a positive integer.";
-        },
-        onSubmit: (value) => {
-          const raw = value.trim();
-          const next: LoadFlowDraft = { ...draft };
-          if (raw) next.numExperts = Number(raw);
-          else delete next.numExperts;
-          this.startLoadFlow(model, next, "confirm");
-        },
-        onCancel: backToManager,
+      fields.push({
+        id: "gpu_offload",
+        label: "GPU Offload",
+        kind: "text",
+        value: draft.gpuOffload ?? "",
+        placeholder: "max, off or 0..1 (lms mode)",
       });
-      return;
     }
+    return fields;
+  }
 
+  private parseLoadForm(model: ModelInfo, values: Record<string, string>): { options: LoadModelOptions | null; error: string | null } {
+    const caps = this.ctx.models.capabilities(model);
+    const raw = (id: string) => (values[id] ?? "").trim();
     const options: LoadModelOptions = {};
-    if (draft.contextLength !== undefined) options.contextLength = draft.contextLength;
-    if (draft.gpuOffload !== undefined) options.gpuOffload = draft.gpuOffload;
-    if (draft.evalBatchSize !== undefined) options.evalBatchSize = draft.evalBatchSize;
-    if (draft.flashAttention !== undefined) options.flashAttention = draft.flashAttention;
-    if (draft.offloadKvCacheToGpu !== undefined) options.offloadKvCacheToGpu = draft.offloadKvCacheToGpu;
-    if (draft.numExperts !== undefined) options.numExperts = draft.numExperts;
+    const fail = (error: string) => ({ options: null, error });
 
-    let validationError: string | null = null;
+    const contextRaw = raw("context_length");
+    if (contextRaw) {
+      const n = Number(contextRaw);
+      if (!Number.isInteger(n) || n < 1) return fail("Context Length must be a positive integer.");
+      if (model.max_context_length && n > model.max_context_length) {
+        return fail(`Context Length cannot exceed this model's maximum of ${model.max_context_length}.`);
+      }
+      options.contextLength = n;
+    }
+
+    if (caps.llamaLoadOptions) {
+      const evalRaw = raw("eval_batch_size");
+      if (evalRaw) {
+        const n = Number(evalRaw);
+        if (!Number.isInteger(n) || n < 1) return fail("Evaluation Batch Size must be a positive integer.");
+        options.evalBatchSize = n;
+      }
+      const flash = parseTriState(raw("flash_attention"));
+      if (flash === "invalid") return fail("Flash Attention must be auto, on or off.");
+      if (flash !== undefined) options.flashAttention = flash;
+      const kv = parseTriState(raw("kv_cache_gpu"));
+      if (kv === "invalid") return fail("Offload KV Cache to GPU must be auto, on or off.");
+      if (kv !== undefined) options.offloadKvCacheToGpu = kv;
+      if (caps.numExperts) {
+        const expertsRaw = raw("num_experts");
+        if (expertsRaw) {
+          const n = Number(expertsRaw);
+          if (!Number.isInteger(n) || n < 1) return fail("Number of Experts must be a positive integer.");
+          options.numExperts = n;
+        }
+      }
+    }
+
+    const parallelRaw = raw("max_parallel");
+    if (parallelRaw) {
+      const n = Number(parallelRaw);
+      if (!Number.isInteger(n) || n < 1) return fail("Max Concurrent Predictions must be a positive integer.");
+      options.maxParallelPredictions = n;
+    }
+    const ttlRaw = raw("ttl_seconds");
+    if (ttlRaw) {
+      const n = Number(ttlRaw);
+      if (!Number.isInteger(n) || n < 1) return fail("TTL Seconds must be a positive integer.");
+      options.ttlSeconds = n;
+    }
+
+    const method = caps.gpuOffloadViaLms ? raw("load_method") || "api" : "api";
+    if (method === "lms") {
+      const conflict =
+        options.evalBatchSize !== undefined ||
+        options.flashAttention !== undefined ||
+        options.offloadKvCacheToGpu !== undefined ||
+        options.numExperts !== undefined;
+      if (conflict) {
+        return fail("lms CLI mode only supports Context Length, Max Concurrent Predictions, TTL and GPU Offload. Reset the other options to auto or empty.");
+      }
+      const offload = (raw("gpu_offload") || "max").toLowerCase();
+      if (!/^(off|max|(?:0(?:\.\d+)?|1(?:\.0+)?))$/.test(offload)) {
+        return fail('GPU Offload must be "off", "max", or a number between 0 and 1.');
+      }
+      options.gpuOffload = offload;
+    } else if (raw("gpu_offload")) {
+      return fail('GPU Offload needs Load Method set to "lms CLI + GPU", or leave it empty.');
+    }
+
     try {
       this.ctx.models.validateLoadOptions(model, options);
     } catch (err) {
-      validationError = errorMessage(err);
+      return fail(errorMessage(err));
     }
-    if (validationError) {
-      this.notify(validationError, "error", 8000);
-      backToManager();
-      return;
-    }
+    return { options, error: null };
+  }
 
-    const rows: string[] = [
-      `Model: ${model.display_name || model.key}`,
-      `Method: ${options.gpuOffload !== undefined ? "official lms CLI (--gpu)" : "LM Studio REST API"}`,
-      `Context length: ${options.contextLength ?? "model default"}`,
-    ];
-    if (options.gpuOffload !== undefined) rows.push(`GPU offload: ${options.gpuOffload}`);
-    if (options.evalBatchSize !== undefined) rows.push(`Eval batch size: ${options.evalBatchSize}`);
-    if (options.flashAttention !== undefined) rows.push(`Flash attention: ${options.flashAttention ? "on" : "off"}`);
-    if (options.offloadKvCacheToGpu !== undefined) rows.push(`KV cache offload: ${options.offloadKvCacheToGpu ? "on" : "off"}`);
-    if (options.numExperts !== undefined) rows.push(`Experts: ${options.numExperts}`);
-
-    this.openConfirmModal({
-      title,
-      message: `${rows.join("\n")}\n\nLoad this model now? Loading a large model can take a while.`,
-      confirmLabel: "Load",
-      help: "Enter / y load · Esc / n cancel",
-      onConfirm: async () => {
-        await this.performLoad(model, options);
+  private startLoadFlow(model: ModelInfo, draft: LoadFlowDraft = {}): void {
+    const label = model.display_name || model.key;
+    const backToManager = () => this.openModelManager(model.key);
+    const fields = this.loadFormFields(model, draft);
+    this.closeSlashPalette();
+    this.textarea.blur();
+    this.modal.openForm({
+      title: `Load ${label}`,
+      fields,
+      submitLabel: "Load Model",
+      cancelLabel: "Cancel",
+      validate: (values) => this.parseLoadForm(model, values).error,
+      onSubmit: async (values) => {
+        const parsed = this.parseLoadForm(model, values);
+        if (parsed.error || !parsed.options) {
+          this.notify(parsed.error ?? "Invalid load options.", "error", 8000);
+          return;
+        }
+        await this.performLoad(model, parsed.options);
       },
       onCancel: backToManager,
     });

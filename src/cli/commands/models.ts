@@ -159,6 +159,8 @@ export function registerModels(program: Command): void {
     .option("--flash-attention <on|off>", "Enable or disable Flash Attention (llama.cpp models)")
     .option("--kv-cache-gpu <on|off>", "Offload KV cache to GPU (llama.cpp models)")
     .option("--num-experts <n>", "Experts per token for Mixture-of-Experts models (llama.cpp models)")
+    .option("--parallel <n>", "Maximum concurrent predictions")
+    .option("--ttl <seconds>", "Auto-unload the model after this many seconds idle")
     .option("--gpu <ratio|max|off>", "GPU offload via official lms CLI (0..1, max, off)")
     .option("--no-echo-config", "Do not ask LM Studio to echo the applied load config")
     .action(async (identifier: string, opts, cmd: Command) => {
@@ -173,6 +175,8 @@ export function registerModels(program: Command): void {
           flashAttention: parseBoolOption(opts.flashAttention, "--flash-attention"),
           numExperts: parseIntOption(opts.numExperts, "--num-experts", { min: 1 }),
           offloadKvCacheToGpu: parseBoolOption(opts.kvCacheGpu, "--kv-cache-gpu"),
+          maxParallelPredictions: parseIntOption(opts.parallel, "--parallel", { min: 1 }),
+          ttlSeconds: parseIntOption(opts.ttl, "--ttl", { min: 1 }),
           gpuOffload,
           echoLoadConfig: gpuOffload !== undefined ? undefined : opts.echoConfig !== false,
         });

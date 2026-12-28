@@ -1,9 +1,11 @@
 import {
   BoxRenderable,
   InputRenderable,
+  MouseButton,
   ScrollBoxRenderable,
   TextRenderable,
   type KeyEvent,
+  type MouseEvent,
   type RenderContext,
 } from "@opentui/core";
 import type { ThemeColors } from "../config/config.js";
@@ -61,14 +63,64 @@ export interface TextModalOptions {
   help?: string;
 }
 
+export type FormFieldKind = "text" | "choice" | "info" | "heading";
+
+export interface FormChoice {
+  value: string;
+  label?: string;
+}
+
+export interface FormField {
+  id: string;
+  label?: string;
+  kind?: FormFieldKind;
+  value?: string;
+  choices?: Array<string | FormChoice>;
+  placeholder?: string;
+  hint?: string;
+  disabled?: boolean;
+}
+
+export interface FormModalOptions {
+  title: string;
+  subtitle?: string;
+  fields: FormField[];
+  submitLabel?: string;
+  cancelLabel?: string;
+  help?: string;
+  validate?: (values: Record<string, string>) => string | null;
+  onSubmit: (values: Record<string, string>) => void | Promise<void>;
+  onCancel?: () => void;
+}
+
+interface FormRowState {
+  field: FormField;
+  row: BoxRenderable;
+  label: TextRenderable | null;
+  valueText: TextRenderable | null;
+  input: InputRenderable | null;
+  value: string;
+}
+
 type ModalState =
   | { kind: "list"; opts: ListModalOptions; selected: number; visible: number }
   | { kind: "input"; opts: InputModalOptions }
   | { kind: "confirm"; opts: ConfirmModalOptions }
   | { kind: "text"; opts: TextModalOptions }
+  | { kind: "form"; opts: FormModalOptions; rows: FormRowState[]; focus: number }
   | null;
 
 type AnyCallback = (() => unknown) | undefined;
+
+function fieldKind(field: FormField): FormFieldKind {
+  return field.kind ?? (field.choices ? "choice" : "text");
+}
+
+function fieldChoices(field: FormField): FormChoice[] {
+  return (field.choices ?? []).map((choice) =>
+    typeof choice === "string" ? { value: choice, label: choice } : choice,
+  );
+}
 
 export class ModalHost {
   readonly overlay: BoxRenderable;
@@ -82,6 +134,7 @@ export class ModalHost {
   private current: ModalState = null;
   private input: InputRenderable | null = null;
   private textScroll: ScrollBoxRenderable | null = null;
+  private formScroll: ScrollBoxRenderable | null = null;
 
   constructor(
     private readonly ctx: RenderContext,
@@ -209,6 +262,7 @@ export class ModalHost {
     }
     this.input = null;
     this.textScroll = null;
+    this.formScroll = null;
     clearChildren(this.body);
   }
 
@@ -280,6 +334,37 @@ export class ModalHost {
       wrapMode: "word",
     });
     this.body.add(message);
+    const actions = new BoxRenderable(this.ctx, {
+      id: "lmterm-modal-confirm-actions",
+      width: "100%",
+      height: 1,
+      flexDirection: "row",
+      justifyContent: "flex-end",
+    });
+    const cancel = new TextRenderable(this.ctx, {
+      id: "lmterm-modal-cancel-button",
+      content: plainStyled(` ${opts.cancelLabel ?? "Cancel"} `, { fg: this.colors.muted, bg: this.colors.panelAlt }),
+      width: "auto",
+      height: 1,
+      wrapMode: "none",
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.cancel();
+      },
+    });
+    const confirm = new TextRenderable(this.ctx, {
+      id: "lmterm-modal-confirm-button",
+      content: plainStyled(` ${opts.confirmLabel ?? "Confirm"} `, { fg: this.colors.selectedFg, bg: opts.danger ? this.colors.error : this.colors.accentSoft, bold: true }),
+      width: "auto",
+      height: 1,
+      wrapMode: "none",
+      paddingLeft: 1,
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.confirm();
+      },
+    });
+    actions.add(cancel);
+    actions.add(confirm);
+    this.body.add(actions);
   }
 
   openText(opts: TextModalOptions): void {
@@ -311,6 +396,359 @@ export class ModalHost {
     return Math.max(5, Math.min(height - 10, 40));
   }
 
+  private formLabelWidth(): number {
+    return Math.max(10, Math.min(28, Math.floor(this.innerWidth() * 0.5)));
+  }
+
+  private formBodyHeight(rowCount: number): number {
+    const height = this.ctx.height || 24;
+    return Math.max(3, Math.min(Math.max(1, rowCount), Math.max(3, height - 11)));
+  }
+
+  private focusableRow(row: FormRowState): boolean {
+    const kind = fieldKind(row.field);
+    return kind !== "heading" && kind !== "info" && !row.field.disabled;
+  }
+
+  openForm(opts: FormModalOptions): void {
+    const fields = opts.fields.map((field) => ({ ...field }));
+    this.current = { kind: "form", opts: { ...opts, fields }, rows: [], focus: 0 };
+    const keys = `↑↓ field · ←→ change · Enter ${opts.submitLabel ?? "submit"} · Esc cancel`;
+    this.showBase({ title: opts.title, subtitle: opts.subtitle, help: opts.help ? `${keys} · ${opts.help}` : keys });
+    this.renderForm();
+  }
+
+  private formValues(): Record<string, string> {
+    if (!this.current || this.current.kind !== "form") return {};
+    const values: Record<string, string> = {};
+    for (const row of this.current.rows) {
+      if (fieldKind(row.field) === "heading") continue;
+      values[row.field.id] = row.input ? row.input.value : row.value;
+    }
+    return values;
+  }
+
+  private renderForm(): void {
+    if (!this.current || this.current.kind !== "form") return;
+    const state = this.current;
+    const opts = state.opts;
+    const inner = this.innerWidth();
+    const labelWidth = this.formLabelWidth();
+    clearChildren(this.body);
+    state.rows = [];
+
+    const scroll = new ScrollBoxRenderable(this.ctx, {
+      id: "lmterm-form-scroll",
+      width: "100%",
+      height: this.formBodyHeight(opts.fields.length),
+      scrollY: true,
+      scrollX: false,
+      stickyScroll: false,
+      backgroundColor: "transparent",
+    });
+    const fieldsBox = new BoxRenderable(this.ctx, {
+      id: "lmterm-form-fields",
+      width: "100%",
+      height: "auto",
+      flexDirection: "column",
+    });
+
+    opts.fields.forEach((field) => {
+      const kind = fieldKind(field);
+      const rowIndex = state.rows.length;
+      if (kind === "heading") {
+        const heading = new TextRenderable(this.ctx, {
+          id: `lmterm-form-heading-${field.id}`,
+          content: plainStyled(` ${field.label ?? ""}`, { fg: this.colors.accent, bold: true }),
+          width: "100%",
+          height: 1,
+          wrapMode: "none",
+        });
+        fieldsBox.add(heading);
+        return;
+      }
+
+      const row = new BoxRenderable(this.ctx, {
+        id: `lmterm-form-row-${field.id}`,
+        width: "100%",
+        height: 1,
+        flexDirection: "row",
+      });
+      const label = new TextRenderable(this.ctx, {
+        id: `lmterm-form-label-${field.id}`,
+        content: "",
+        width: labelWidth,
+        height: 1,
+        wrapMode: "none",
+        flexShrink: 0,
+      });
+
+      if (kind === "text" && !field.disabled) {
+        const input = new InputRenderable(this.ctx, {
+          id: `lmterm-form-input-${field.id}`,
+          width: inner - labelWidth,
+          value: field.value ?? "",
+          placeholder: field.placeholder ?? "",
+          maxLength: 200,
+          backgroundColor: this.colors.inputBg,
+          textColor: this.colors.text,
+          focusedBackgroundColor: this.colors.selectedBg,
+          focusedTextColor: this.colors.selectedFg,
+          placeholderColor: this.colors.dim,
+        });
+        input.onSubmit = () => this.submitForm();
+        const click = (event: MouseEvent) => {
+          if (event.button !== MouseButton.LEFT) return;
+          event.stopPropagation();
+          this.focusFormRow(rowIndex);
+        };
+        input.onContentChange = () => {
+          if (this.errorText.visible) this.setError(null);
+        };
+        row.onMouseDown = click;
+        label.onMouseDown = click;
+        row.add(label);
+        row.add(input);
+        state.rows.push({ field, row, label, valueText: null, input, value: field.value ?? "" });
+      } else {
+        const valueText = new TextRenderable(this.ctx, {
+          id: kind === "choice" ? `lmterm-form-choice-${field.id}` : `lmterm-form-value-${field.id}`,
+          content: "",
+          width: inner - labelWidth,
+          height: 1,
+          wrapMode: "none",
+        });
+        const click = (event: MouseEvent) => {
+          if (event.button !== MouseButton.LEFT) return;
+          event.stopPropagation();
+          this.focusFormRow(rowIndex);
+          if (kind === "choice" && !field.disabled) this.cycleFormValue(rowIndex, 1);
+        };
+        row.onMouseDown = click;
+        label.onMouseDown = click;
+        valueText.onMouseDown = click;
+        row.add(label);
+        row.add(valueText);
+        const initial = field.value ?? (kind === "choice" ? fieldChoices(field)[0]?.value ?? "" : "");
+        state.rows.push({ field, row, label, valueText, input: null, value: initial });
+      }
+      fieldsBox.add(row);
+    });
+
+    scroll.add(fieldsBox);
+    this.formScroll = scroll;
+    this.body.add(scroll);
+
+    const buttons = new BoxRenderable(this.ctx, {
+      id: "lmterm-form-buttons",
+      width: "100%",
+      height: 1,
+      flexDirection: "row",
+      justifyContent: "flex-end",
+    });
+    const cancel = new TextRenderable(this.ctx, {
+      id: "lmterm-form-cancel-button",
+      content: plainStyled(` ${opts.cancelLabel ?? "Cancel"} `, { fg: this.colors.muted, bg: this.colors.panelAlt }),
+      width: "auto",
+      height: 1,
+      wrapMode: "none",
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.cancel();
+      },
+      onMouseOver: () => {
+        cancel.content = plainStyled(` ${opts.cancelLabel ?? "Cancel"} `, { fg: this.colors.selectedFg, bg: this.colors.accentSoft });
+      },
+      onMouseOut: () => {
+        cancel.content = plainStyled(` ${opts.cancelLabel ?? "Cancel"} `, { fg: this.colors.muted, bg: this.colors.panelAlt });
+      },
+    });
+    const submitLabel = opts.submitLabel ?? "Submit";
+    const submit = new TextRenderable(this.ctx, {
+      id: "lmterm-form-submit-button",
+      content: plainStyled(` ${submitLabel} `, { fg: this.colors.selectedFg, bg: this.colors.accentSoft, bold: true }),
+      width: "auto",
+      height: 1,
+      wrapMode: "none",
+      paddingLeft: 1,
+      onMouseDown: (event) => {
+        if (event.button === MouseButton.LEFT) this.submitForm();
+      },
+      onMouseOver: () => {
+        submit.content = plainStyled(` ${submitLabel} `, { fg: this.colors.selectedFg, bg: this.colors.accent, bold: true });
+      },
+      onMouseOut: () => {
+        submit.content = plainStyled(` ${submitLabel} `, { fg: this.colors.selectedFg, bg: this.colors.accentSoft, bold: true });
+      },
+    });
+    buttons.add(cancel);
+    buttons.add(submit);
+    this.body.add(buttons);
+
+    const first = state.rows.findIndex((row) => this.focusableRow(row));
+    if (!state.rows[state.focus] || !this.focusableRow(state.rows[state.focus]!)) {
+      state.focus = first >= 0 ? first : 0;
+    }
+    this.updateFormFocus();
+  }
+
+  private focusFormRow(index: number): void {
+    if (!this.current || this.current.kind !== "form") return;
+    const row = this.current.rows[index];
+    if (!row || !this.focusableRow(row)) return;
+    this.current.focus = index;
+    if (this.errorText.visible) this.setError(null);
+    this.updateFormFocus();
+  }
+
+  private moveFormFocus(delta: number): void {
+    if (!this.current || this.current.kind !== "form") return;
+    const state = this.current;
+    if (state.rows.length === 0) return;
+    let index = state.focus;
+    for (let step = 0; step < state.rows.length; step++) {
+      index = (index + delta + state.rows.length) % state.rows.length;
+      if (this.focusableRow(state.rows[index]!)) break;
+    }
+    state.focus = index;
+    if (this.errorText.visible) this.setError(null);
+    this.updateFormFocus();
+  }
+
+  private cycleFormValue(index: number, direction: number): void {
+    if (!this.current || this.current.kind !== "form") return;
+    const row = this.current.rows[index];
+    if (!row || fieldKind(row.field) !== "choice" || row.field.disabled) return;
+    const choices = fieldChoices(row.field);
+    if (choices.length === 0) return;
+    const current = choices.findIndex((choice) => choice.value === row.value);
+    const next = ((current < 0 ? 0 : current) + direction + choices.length) % choices.length;
+    row.value = choices[next]!.value;
+    this.updateFormFocus();
+  }
+
+  private updateFormFocus(): void {
+    if (!this.current || this.current.kind !== "form") return;
+    const state = this.current;
+    const inner = this.innerWidth();
+    const labelWidth = this.formLabelWidth();
+    const c = this.colors;
+
+    state.rows.forEach((row, index) => {
+      const focused = index === state.focus;
+      const kind = fieldKind(row.field);
+      if (row.label) {
+        const text = padEndDisplay(` ${row.field.label ?? ""}`, labelWidth);
+        row.label.content = plainStyled(text, {
+          fg: focused ? c.accent : row.field.disabled ? c.dim : c.muted,
+          bold: focused,
+        });
+      }
+      const inputEditable = row.input !== null && focused && !row.field.disabled;
+      if (row.input) {
+        if (inputEditable) row.input.focus();
+        else row.input.blur();
+      }
+      if (!row.valueText) return;
+      const available = Math.max(1, inner - labelWidth);
+      let text: string;
+      if (kind === "choice") {
+        const choices = fieldChoices(row.field);
+        const chosen = choices.find((choice) => choice.value === row.value) ?? choices[0];
+        const control = `‹ ${chosen?.label ?? chosen?.value ?? ""} ›`;
+        const hint = row.field.hint ? `  ${row.field.hint}` : "";
+        text = truncate(`${control}${hint}`, available);
+        row.valueText.content = plainStyled(text, {
+          fg: row.field.disabled ? c.dim : focused ? c.accent : c.text,
+          bold: focused && !row.field.disabled,
+        });
+      } else if (kind === "text" && row.field.disabled) {
+        const hint = row.field.hint ? `  ${row.field.hint}` : "";
+        text = truncate(`${row.value}${hint}`, available);
+        row.valueText.content = plainStyled(text, { fg: c.dim });
+      } else {
+        const hint = row.field.hint ? `  ${row.field.hint}` : "";
+        text = truncate(`${row.value}${hint}`, available);
+        row.valueText.content = plainStyled(text, { fg: focused ? c.text : c.dim });
+      }
+    });
+
+    const active = state.rows[state.focus];
+    if (active && this.formScroll) {
+      try {
+        this.formScroll.scrollChildIntoView(active.row, { align: "nearest" });
+      } catch {
+      }
+    }
+  }
+
+  private submitForm(): void {
+    if (!this.current || this.current.kind !== "form") return;
+    const opts = this.current.opts;
+    const values = this.formValues();
+    const problem = opts.validate ? opts.validate(values) : null;
+    if (problem) {
+      this.setError(problem);
+      return;
+    }
+    const callback = opts.onSubmit;
+    this.close();
+    this.invoke(() => callback(values));
+  }
+
+  private handleFormKey(key: KeyEvent, state: Extract<ModalState, { kind: "form" }>): boolean {
+    const name = key.name;
+    const plain = !key.ctrl && !key.meta;
+    if (name === "escape") {
+      key.preventDefault();
+      this.cancel();
+      return true;
+    }
+    if (name === "return" || name === "kpenter" || name === "linefeed") {
+      key.preventDefault();
+      this.submitForm();
+      return true;
+    }
+    if (name === "tab") {
+      key.preventDefault();
+      if (plain) this.moveFormFocus(key.shift ? -1 : 1);
+      return true;
+    }
+    if (key.ctrl || key.meta) return true;
+    if (name === "pageup" || name === "page-up") {
+      key.preventDefault();
+      this.formScroll?.scrollBy(-1, "viewport");
+      return true;
+    }
+    if (name === "pagedown" || name === "page-down") {
+      key.preventDefault();
+      this.formScroll?.scrollBy(1, "viewport");
+      return true;
+    }
+    const row = state.rows[state.focus];
+    if (!row) return true;
+    const kind = fieldKind(row.field);
+    const editable = !row.field.disabled && (kind === "text" || kind === "choice");
+    if (name === "up" || (!editable && name === "k")) {
+      key.preventDefault();
+      this.moveFormFocus(-1);
+      return true;
+    }
+    if (name === "down" || (!editable && name === "j")) {
+      key.preventDefault();
+      this.moveFormFocus(1);
+      return true;
+    }
+    if (kind === "choice" && !row.field.disabled) {
+      key.preventDefault();
+      if (name === "left" || name === "h") this.cycleFormValue(state.focus, -1);
+      else if (name === "right" || name === "l" || name === "space") this.cycleFormValue(state.focus, 1);
+      return true;
+    }
+    if (kind === "text" && editable) return false;
+    if (plain) key.preventDefault();
+    return true;
+  }
+
   updateList(items: ModalItem[], selectedIndex?: number): void {
     if (!this.current || this.current.kind !== "list") return;
     this.current.opts.items = items;
@@ -323,6 +761,13 @@ export class ModalHost {
     this.panel.width = this.panelWidth();
     if (this.current.kind === "list") this.renderList();
     else if (this.current.kind === "text" && this.textScroll) this.textScroll.height = this.textHeight();
+    else if (this.current.kind === "form") {
+      const values = this.formValues();
+      for (const field of this.current.opts.fields) {
+        if (values[field.id] !== undefined) field.value = values[field.id];
+      }
+      this.renderForm();
+    }
   }
 
   relayout(): void {
@@ -384,6 +829,11 @@ export class ModalHost {
         width: "100%",
         height: 1,
         wrapMode: "none",
+        onMouseDown: (event) => {
+          if (event.button !== MouseButton.LEFT || item.disabled || this.current?.kind !== "list") return;
+          this.current.selected = i;
+          this.selectCurrent();
+        },
       });
       this.body.add(row);
     }
@@ -446,9 +896,17 @@ export class ModalHost {
     this.current = null;
     this.input = null;
     this.textScroll = null;
+    this.formScroll = null;
     this.overlay.visible = false;
     clearChildren(this.body);
     this.onClosed();
+  }
+
+  private confirm(): void {
+    if (!this.current || this.current.kind !== "confirm") return;
+    const callback = this.current.opts.onConfirm;
+    this.close();
+    this.invoke(callback);
   }
 
   private cancel(): void {
@@ -458,6 +916,7 @@ export class ModalHost {
     if (state.kind === "input") callback = state.opts.onCancel;
     else if (state.kind === "confirm") callback = state.opts.onCancel;
     else if (state.kind === "list") callback = state.opts.onClose;
+    else if (state.kind === "form") callback = state.opts.onCancel;
     else callback = undefined;
     this.close();
     this.invoke(callback);
@@ -466,6 +925,7 @@ export class ModalHost {
   handleKey(key: KeyEvent): boolean {
     const state = this.current;
     if (!state) return false;
+    if (state.kind === "form") return this.handleFormKey(key, state);
     // Ordinary keys in input modals fall through to the focused InputRenderable.
     if (state.kind === "input") {
       if (key.name === "escape") {
@@ -488,9 +948,7 @@ export class ModalHost {
       }
       if (key.name === "return" || key.name === "kpenter" || key.name === "linefeed" || (!key.ctrl && !key.meta && key.name === "y")) {
         key.preventDefault();
-        const callback = state.opts.onConfirm;
-        this.close();
-        this.invoke(callback);
+        this.confirm();
         return true;
       }
       if (!key.ctrl && !key.meta) key.preventDefault();
@@ -585,6 +1043,7 @@ export class ModalHost {
     this.current = null;
     this.input = null;
     this.textScroll = null;
+    this.formScroll = null;
     try {
       this.overlay.destroyRecursively();
     } catch {

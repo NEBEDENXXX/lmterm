@@ -127,6 +127,10 @@ test("ModelManager validates load options against model capabilities and lms ava
     assert.throws(() => manager.validateLoadOptions(dense, { contextLength: 8192 }), /exceeds this model's maximum/);
     assert.throws(() => manager.validateLoadOptions(dense, { contextLength: 1.5 }), /positive integer/);
     assert.throws(() => manager.validateLoadOptions(dense, { evalBatchSize: 0 }), /positive integer/);
+    assert.throws(() => manager.validateLoadOptions(dense, { maxParallelPredictions: 0 }), /positive integer/);
+    assert.throws(() => manager.validateLoadOptions(dense, { maxParallelPredictions: 1.5 }), /positive integer/);
+    assert.throws(() => manager.validateLoadOptions(dense, { ttlSeconds: 0 }), /positive integer/);
+    assert.doesNotThrow(() => manager.validateLoadOptions(embed, { maxParallelPredictions: 2, ttlSeconds: 30 }));
     assert.doesNotThrow(() => manager.validateLoadOptions(dense, { contextLength: 4096, flashAttention: true, offloadKvCacheToGpu: true, evalBatchSize: 256 }));
     assert.doesNotThrow(() => manager.validateLoadOptions(moe, { numExperts: 4 }));
 
@@ -206,7 +210,7 @@ test("ModelManager applies GPU offload through the official lms CLI and reloads 
     const manager = new ModelManager(new LmStudioClient({ endpoint: mock.url }), library, paths, null);
     assert.equal(manager.capabilities(sampleModels().models[0] as never).gpuOffloadViaLms, true);
 
-    const outcome = await manager.load("Test Chat Model", { gpuOffload: "max", contextLength: 2048 });
+    const outcome = await manager.load("Test Chat Model", { gpuOffload: "max", contextLength: 2048, maxParallelPredictions: 2, ttlSeconds: 30 });
     assert.equal(outcome.via, "lms-cli");
     assert.equal(outcome.instance_id, "lms-inst-1");
     assert.equal(outcome.status, "loaded");
@@ -219,6 +223,10 @@ test("ModelManager applies GPU offload through the official lms CLI and reloads 
       "--yes",
       "--context-length",
       "2048",
+      "--parallel",
+      "2",
+      "--ttl",
+      "30",
     ]);
     assert.equal(mock.requests.some((r) => r.path === "/api/v1/models/load"), false, "GPU offload uses lms, not REST load");
     library.close();

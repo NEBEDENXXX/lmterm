@@ -7,6 +7,23 @@ export { ConfigError };
 export type ReasoningMode = "off" | "on" | "low" | "medium" | "high";
 export const REASONING_MODES: ReasoningMode[] = ["off", "on", "low", "medium", "high"];
 
+const SHORTCUT_MODIFIERS = ["ctrl", "alt", "shift", "meta"] as const;
+const RESERVED_SHORTCUTS = new Set(["ctrl+c", "escape", "tab", "return", "kpenter", "linefeed", "up", "down", "left", "right", "pageup", "pagedown", "backspace", "delete", "space"]);
+
+export function normalizeKeybinding(input: string): string {
+  const parts = input.trim().toLowerCase().split("+").map((part) => part.trim());
+  const key = parts.pop() ?? "";
+  if (!key || parts.some((part) => !SHORTCUT_MODIFIERS.includes(part as typeof SHORTCUT_MODIFIERS[number]))) {
+    throw new ConfigError(`Invalid key binding: ${input}`);
+  }
+  if (new Set(parts).size !== parts.length) throw new ConfigError(`Duplicate modifier in key binding: ${input}`);
+  if (!/^(?:[a-z0-9]|f(?:[1-9]|1[0-2]))$/.test(key) || (!parts.length && !/^f(?:[1-9]|1[0-2])$/.test(key)) || RESERVED_SHORTCUTS.has([...parts, key].join("+"))) {
+    throw new ConfigError(`Unsupported key binding: ${input}`);
+  }
+  const modifiers = SHORTCUT_MODIFIERS.filter((modifier) => parts.includes(modifier));
+  return [...modifiers, key].join("+");
+}
+
 export interface GenerationParams {
   temperature?: number;
   topP?: number;
@@ -30,6 +47,40 @@ export const DEFAULT_GENERATION: GenerationParams = {
 export const MCP_POLICIES = ["confirm", "configured"] as const;
 export type McpPolicy = (typeof MCP_POLICIES)[number];
 
+export interface TuiKeybindings {
+  newSession: string;
+  modelPicker: string;
+  search: string;
+  refresh: string;
+  editLast: string;
+  help: string;
+  modelManager: string;
+  presets: string;
+  params: string;
+  regenerate: string;
+  mcp: string;
+  export: string;
+  copyLast: string;
+  settings: string;
+}
+
+export const DEFAULT_TUI_KEYBINDINGS: TuiKeybindings = {
+  newSession: "ctrl+n",
+  modelPicker: "ctrl+p",
+  search: "ctrl+f",
+  refresh: "ctrl+r",
+  editLast: "ctrl+e",
+  help: "f1",
+  modelManager: "f2",
+  presets: "f3",
+  params: "f4",
+  regenerate: "f5",
+  mcp: "f6",
+  export: "f7",
+  copyLast: "f8",
+  settings: "f9",
+};
+
 export interface TuiConfig {
   showReasoning: boolean;
   showToolCalls: boolean;
@@ -37,6 +88,7 @@ export interface TuiConfig {
   monitorPanel: boolean;
   targetFps: number;
   mouse: boolean;
+  keybindings: TuiKeybindings;
 }
 
 export interface AppConfig {
@@ -128,6 +180,31 @@ export const GRAPHITE_THEME: ThemeColors = {
   inputBg: "#0e1115",
 };
 
+export const ROSEWOOD_THEME: ThemeColors = {
+  bg: "#050505",
+  bgAlt: "#101010",
+  panel: "#090909",
+  panelAlt: "#151013",
+  border: "#3d1c24",
+  borderFocus: "#d78b9a",
+  text: "#efe5e7",
+  muted: "#c2aeb3",
+  dim: "#78676c",
+  accent: "#d78b9a",
+  accentSoft: "#8b3547",
+  user: "#f1ebed",
+  assistant: "#efe5e7",
+  reasoning: "#b07a86",
+  code: "#f1dce0",
+  codeBg: "#120b0d",
+  success: "#a7c7a8",
+  warning: "#d6aa69",
+  error: "#ff7373",
+  selectedBg: "#35161f",
+  selectedFg: "#fff4f6",
+  inputBg: "#10090b",
+};
+
 export const generationParamsSchema = z
   .object({
     temperature: z.number().min(0).max(2).optional(),
@@ -141,6 +218,35 @@ export const generationParamsSchema = z
   })
   .strict();
 
+const keybindingValueSchema = z.string().transform((value, ctx) => {
+  try {
+    return normalizeKeybinding(value);
+  } catch (error) {
+    ctx.addIssue({ code: "custom", message: error instanceof Error ? error.message : "Invalid key binding." });
+    return z.NEVER;
+  }
+});
+
+const keybindingsSchema = z
+  .object({
+    newSession: keybindingValueSchema,
+    modelPicker: keybindingValueSchema,
+    search: keybindingValueSchema,
+    refresh: keybindingValueSchema,
+    editLast: keybindingValueSchema,
+    help: keybindingValueSchema,
+    modelManager: keybindingValueSchema,
+    presets: keybindingValueSchema,
+    params: keybindingValueSchema,
+    regenerate: keybindingValueSchema,
+    mcp: keybindingValueSchema,
+    export: keybindingValueSchema,
+    copyLast: keybindingValueSchema,
+    settings: keybindingValueSchema,
+  })
+  .strict()
+  .refine((bindings) => new Set(Object.values(bindings)).size === Object.keys(bindings).length, "Key bindings must be unique.");
+
 const tuiSchema = z.object({
   showReasoning: z.boolean(),
   showToolCalls: z.boolean(),
@@ -148,6 +254,7 @@ const tuiSchema = z.object({
   monitorPanel: z.boolean(),
   targetFps: z.number().int().min(5).max(60),
   mouse: z.boolean(),
+  keybindings: keybindingsSchema,
 });
 
 const configSchema = z
@@ -171,7 +278,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   requestTimeoutMs: 15_000,
   chatIdleTimeoutMs: 180_000,
   lmsBinary: null,
-  theme: "graphite",
+  theme: "rosewood",
   monitorIntervalMs: 2000,
   defaultPresetId: null,
   mcpPolicy: "confirm",
@@ -179,10 +286,11 @@ export const DEFAULT_CONFIG: AppConfig = {
   tui: {
     showReasoning: true,
     showToolCalls: true,
-    sidebarWidth: 24,
+    sidebarWidth: 36,
     monitorPanel: true,
     targetFps: 30,
     mouse: true,
+    keybindings: { ...DEFAULT_TUI_KEYBINDINGS },
   },
   customThemes: {},
 };
@@ -211,7 +319,15 @@ export function normalizeEndpoint(input: string): string {
 function mergeDefaults(raw: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...DEFAULT_CONFIG, ...raw };
   out.defaults = { ...DEFAULT_GENERATION, ...(typeof raw.defaults === "object" && raw.defaults ? raw.defaults : {}) };
-  out.tui = { ...DEFAULT_CONFIG.tui, ...(typeof raw.tui === "object" && raw.tui ? raw.tui : {}) };
+  const rawTui = typeof raw.tui === "object" && raw.tui ? raw.tui as Record<string, unknown> : {};
+  out.tui = {
+    ...DEFAULT_CONFIG.tui,
+    ...rawTui,
+    keybindings: {
+      ...DEFAULT_TUI_KEYBINDINGS,
+      ...(typeof rawTui.keybindings === "object" && rawTui.keybindings ? rawTui.keybindings : {}),
+    },
+  };
   out.customThemes = { ...(typeof raw.customThemes === "object" && raw.customThemes ? raw.customThemes : {}) };
   return out;
 }
@@ -291,10 +407,11 @@ export function resolveRuntimeSettings(
 }
 
 export function resolveTheme(config: AppConfig, name = config.theme): { name: string; colors: ThemeColors } {
+  if (name === "rosewood") return { name, colors: ROSEWOOD_THEME };
   if (name === "graphite") return { name, colors: GRAPHITE_THEME };
   const custom = config.customThemes[name];
   if (custom) return { name, colors: custom };
-  return { name: "graphite", colors: GRAPHITE_THEME };
+  return { name: "rosewood", colors: ROSEWOOD_THEME };
 }
 
 export function getAtPath(obj: unknown, dotted: string): { found: boolean; value: unknown } {

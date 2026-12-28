@@ -88,8 +88,8 @@ export function registerConfig(program: Command): void {
           candidate.endpoint = normalizeEndpoint(candidate.endpoint);
         }
         if (key === "theme" && typeof candidate.theme === "string") {
-          if (candidate.theme !== "graphite" && !(candidate.theme in candidate.customThemes)) {
-            throw new ConfigError(`Unknown theme "${candidate.theme}". Built-in: graphite. Custom themes: ${Object.keys(candidate.customThemes).join(", ") || "none"}.`);
+          if (candidate.theme !== "graphite" && candidate.theme !== "rosewood" && !(candidate.theme in candidate.customThemes)) {
+            throw new ConfigError(`Unknown theme "${candidate.theme}". Built-in: rosewood, graphite. Custom themes: ${Object.keys(candidate.customThemes).join(", ") || "none"}.`);
           }
         }
         writeConfigFile(ctx.paths, candidate);

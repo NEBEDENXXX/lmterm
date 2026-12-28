@@ -7,6 +7,8 @@ import { resolvePaths } from "../dist/config/paths.js";
 import {
   DEFAULT_CONFIG,
   DEFAULT_GENERATION,
+  DEFAULT_TUI_KEYBINDINGS,
+  normalizeKeybinding,
   normalizeEndpoint,
   readConfigFile,
   readCredentials,
@@ -43,9 +45,14 @@ test("config files are validated, round-tripped and private", () => {
     const custom = {
       ...DEFAULT_CONFIG,
       endpoint: "http://127.0.0.1:4321",
-      theme: "graphite",
+      theme: "rosewood",
       defaults: { ...DEFAULT_GENERATION, temperature: 0.3, maxOutputTokens: 2048 },
-      tui: { ...DEFAULT_CONFIG.tui, monitorPanel: false, sidebarWidth: 28 },
+      tui: {
+        ...DEFAULT_CONFIG.tui,
+        monitorPanel: false,
+        sidebarWidth: 28,
+        keybindings: { ...DEFAULT_TUI_KEYBINDINGS, help: "ctrl+alt+h" },
+      },
     };
     writeConfigFile(paths, custom);
     if (process.platform !== "win32") {
@@ -68,6 +75,37 @@ test("config files are validated, round-tripped and private", () => {
     assert.throws(() => readConfigFile(paths), (err: unknown) => err instanceof ConfigError && /tui\.targetFps/.test(err.message));
 
     assert.throws(() => writeConfigFile(paths, { ...DEFAULT_CONFIG, requestTimeoutMs: -5 }), ConfigError);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("keybinding values normalize modifiers and reject reserved, invalid, or duplicate keys", () => {
+  assert.equal(normalizeKeybinding("CTRL+SHIFT+H"), "ctrl+shift+h");
+  assert.equal(normalizeKeybinding("F10"), "f10");
+  assert.throws(() => normalizeKeybinding("ctrl+escape"), ConfigError);
+  assert.throws(() => normalizeKeybinding("ctrl+tab"), ConfigError);
+  assert.throws(() => normalizeKeybinding("ctrl+ctrl+h"), ConfigError);
+  assert.throws(() => normalizeKeybinding("ctrl+shift"), ConfigError);
+  assert.throws(() => normalizeKeybinding("h"), ConfigError);
+
+  const tmp = makeTempEnv();
+  try {
+    const paths = resolvePaths();
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.tui.keybindings = { ...config.tui.keybindings, help: "ctrl+alt+h" };
+    writeConfigFile(paths, config);
+    assert.equal(readConfigFile(paths).tui.keybindings.help, "ctrl+alt+h");
+
+    fs.writeFileSync(paths.configFile, JSON.stringify({ tui: { keybindings: { help: "f10" } } }));
+    const migrated = readConfigFile(paths);
+    assert.equal(migrated.tui.keybindings.help, "f10");
+    assert.equal(migrated.tui.keybindings.modelPicker, DEFAULT_TUI_KEYBINDINGS.modelPicker);
+
+    fs.writeFileSync(paths.configFile, JSON.stringify({ tui: { keybindings: { help: "ctrl+escape" } } }));
+    assert.throws(() => readConfigFile(paths), ConfigError);
+    fs.writeFileSync(paths.configFile, JSON.stringify({ tui: { keybindings: { help: "ctrl+h", newSession: "CTRL+H" } } }));
+    assert.throws(() => readConfigFile(paths), ConfigError);
   } finally {
     tmp.cleanup();
   }
@@ -113,10 +151,10 @@ test("runtime settings prefer CLI token, then env, then stored credentials", () 
   }
 });
 
-test("resolveTheme falls back to graphite for unknown custom themes", () => {
+test("resolveTheme uses built-in themes and falls back to rosewood for unknown custom themes", () => {
   const config = structuredClone(DEFAULT_CONFIG);
   assert.equal(resolveTheme(config, "graphite").colors.accent, "#e05252");
-  assert.equal(resolveTheme(config, "missing").name, "graphite");
+  assert.equal(resolveTheme(config, "missing").name, "rosewood");
   const custom = { ...resolveTheme(config, "graphite").colors, accent: "#00ff00" };
   config.customThemes = { custom };
   assert.equal(resolveTheme(config, "custom").colors.accent, "#00ff00");

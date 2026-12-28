@@ -144,6 +144,10 @@ test("CLI config get, set, list, path and init validate input and keep private m
     assert.equal(badKey.code, 1);
     assert.equal(parseJson<{ error: { code: string } }>(badKey.stdout).error.code, "config_error");
 
+    const rosewood = await cli(env, ["--json", "config", "set", "theme", "rosewood"]);
+    assert.equal(rosewood.code, 0);
+    assert.equal(parseJson<{ value: string }>(rosewood.stdout).value, "rosewood");
+
     const badTheme = await cli(env, ["--json", "config", "set", "theme", "nope"]);
     assert.equal(badTheme.code, 1);
     assert.match(parseJson<{ error: { message: string } }>(badTheme.stdout).error.message, /Unknown theme/);

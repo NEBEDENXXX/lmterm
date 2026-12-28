@@ -106,7 +106,7 @@ test("load/unload/download send only documented fields and omit unset options", 
   await mock.start();
   try {
     const client = makeClient(mock.url);
-    const loaded = await client.loadModel("test/chat-model", { contextLength: 4096, flashAttention: true, numExperts: 4 });
+    const loaded = await client.loadModel("test/chat-model", { contextLength: 4096, flashAttention: true, numExperts: 4, maxParallelPredictions: 2, ttlSeconds: 60 });
     assert.equal(loaded.instance_id, "inst-1");
     const loadBody = mock.requests.find((r) => r.path === "/api/v1/models/load")!.body as Record<string, unknown>;
     assert.deepEqual(loadBody, {
@@ -114,6 +114,8 @@ test("load/unload/download send only documented fields and omit unset options", 
       context_length: 4096,
       flash_attention: true,
       num_experts: 4,
+      parallel: 2,
+      ttl_seconds: 60,
     });
     assert.equal("gpu_offload" in loadBody, false);
 

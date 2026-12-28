@@ -53,7 +53,7 @@ async function openTui(
   await mock.start();
   const env = makeTempEnv();
   const ctx = buildContext({ endpoint: mock.url, noColor: true }, { noColor: true });
-  const setup = await createTestRenderer({ width, height, exitOnCtrlC: false, autoFocus: false });
+  const setup = await createTestRenderer({ width, height, exitOnCtrlC: false, autoFocus: false, useMouse: true });
   const app = new TuiApp(setup.renderer, ctx, { ownsRenderer: false });
   await app.init();
   await setup.renderOnce();
@@ -71,38 +71,57 @@ async function openTui(
   };
 }
 
-test("TUI renders the graphite chrome, sessions and models down to 80x24", async () => {
+test("TUI renders the minimal rosewood layout and right-side drawer down to 80x24", async () => {
   let mockRequests = 0;
   const h = await openTui(100, 30, (req, res) => {
     mockRequests++;
     modelsRoute()(req, res);
   });
   try {
-    const frame = await waitFrame(h.setup, (f) => f.includes("LM TERMINAL") && f.includes("Test Chat Model") && f.includes("online"));
-    assert.match(frame, /SESSIONS/);
-    assert.match(frame, /MODELS/);
+    let frame = await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("chats") && f.includes("settings") && f.includes("online"));
+    assert.match(frame, /\+ new/);
+    assert.match(frame, /models/);
+    assert.match(frame, /menu/);
     assert.match(frame, /New chat/);
-    assert.match(frame, /Message — Enter to send, Shift\+Enter for newline/);
-    assert.match(frame, /1\/3 loaded/);
+    assert.match(frame, /1\/3/);
+    assert.doesNotMatch(frame, /LM TERMINAL/);
+    assert.doesNotMatch(frame, /Shift\+Enter newline/);
+    assert.doesNotMatch(frame, /F1 help/);
+    assert.doesNotMatch(frame, /Test Chat Model/);
     assert.ok(mockRequests >= 1);
+
+    const headerLine = frame.split("\n").findIndex((line) => line.includes("models") && line.includes("settings"));
+    assert.ok(headerLine >= 0);
+    await h.setup.mockMouse.click(frame.split("\n")[headerLine]!.indexOf("models") + 1, headerLine);
+    frame = await waitFrame(h.setup, (f) => f.includes("models 1/3") && f.includes("Test Chat Model") && f.includes("Test Loaded Model"));
+    assert.match(frame, /manage/);
+    assert.match(frame, /refresh/);
+
+    const tabLine = frame.split("\n").findIndex((line) => line.includes("models 1/3") && line.includes("system"));
+    assert.ok(tabLine >= 0);
+    await h.setup.mockMouse.click(frame.split("\n")[tabLine]!.indexOf("system") + 1, tabLine);
+    frame = await waitFrame(h.setup, (f) => f.includes("lm studio") && f.includes("CPU"));
+    assert.match(frame, /RAM/);
+    assert.match(frame, /online/);
 
     h.setup.resize(80, 24);
     await h.setup.flush();
-    const compact = await waitFrame(h.setup, (f) => f.includes("SESSIONS") && f.includes("LM TERMINAL"));
-    assert.match(compact, /Test Chat Model/);
+    const compact = await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    assert.match(compact, /chats/);
+    assert.match(compact, /models/);
     assert.doesNotMatch(compact, /LM Terminal monitor/);
 
     h.setup.resize(120, 30);
     await h.setup.flush();
     await sleep(30);
-    const wide = await waitFrame(h.setup, (f) => f.includes("SESSIONS") && f.includes("CPU"));
-    assert.match(wide, /Test Chat Model/);
+    const wide = await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("system"));
+    assert.match(wide, /CPU/);
   } finally {
     await h.close();
   }
 });
 
-test("TUI assigns a model from the sidebar and sends a message with Enter", async () => {
+test("TUI assigns a model from the drawer and sends a message with Enter", async () => {
   let chatCalls = 0;
   const h = await openTui(110, 32, (req, res) => {
     if (req.path === "/api/v1/models") {
@@ -124,12 +143,13 @@ test("TUI assigns a model from the sidebar and sends a message with Enter", asyn
     json(res, 404, { error: { type: "not_found", message: req.path } });
   });
   try {
-    await waitFrame(h.setup, (f) => f.includes("Test Chat Model") && f.includes("online"));
-
-    h.setup.mockInput.pressTab();
-    h.setup.mockInput.pressTab();
-    h.setup.mockInput.pressEnter();
-    await h.setup.flush();
+    let frame = await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online") && f.includes("models"));
+    const headerLine = frame.split("\n").findIndex((line) => line.includes("models") && line.includes("settings"));
+    await h.setup.mockMouse.click(frame.split("\n")[headerLine]!.indexOf("models") + 1, headerLine);
+    frame = await waitFrame(h.setup, (f) => f.includes("models 1/3") && f.includes("Test Chat Model"));
+    const modelLine = frame.split("\n").findIndex((line) => line.includes("Test Chat Model"));
+    assert.ok(modelLine >= 0);
+    await h.setup.mockMouse.click(frame.split("\n")[modelLine]!.indexOf("Test Chat Model") + 1, modelLine);
     await waitFrame(h.setup, (f) => f.includes("Model set to Test Chat Model"));
 
     h.setup.mockInput.typeText("Hello TUI");
@@ -151,7 +171,6 @@ test("TUI assigns a model from the sidebar and sends a message with Enter", asyn
     assert.equal(messages.length, 2);
     assert.equal(messages[1]!.content, "Hello from the mock model!");
 
-
     h.setup.mockInput.typeText("Again");
     h.setup.mockInput.pressEnter();
     await waitFrame(h.setup, (f) => f.includes("Second reply to Again"));
@@ -169,7 +188,7 @@ test("TUI assigns a model from the sidebar and sends a message with Enter", asyn
 test("TUI F1 opens help and Escape closes it; F2 lists models", async () => {
   const h = await openTui(110, 32, modelsRoute());
   try {
-    await waitFrame(h.setup, (f) => f.includes("Test Chat Model"));
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
     h.setup.mockInput.pressKey("F1");
     const help = await waitFrame(h.setup, (f) => f.includes("Help — LM Terminal"));
     assert.match(help, /Enter\s+Send the message/);
@@ -191,19 +210,172 @@ test("TUI F1 opens help and Escape closes it; F2 lists models", async () => {
   }
 });
 
-test("TUI submits the context length input with Enter and advances the model load flow", async () => {
+test("TUI uses mouse buttons and drawer rows to switch and delete sessions", async () => {
   const h = await openTui(110, 32, modelsRoute());
   try {
-    await waitFrame(h.setup, (f) => f.includes("Test Chat Model") && f.includes("online"));
-    h.setup.mockInput.pressKey("F2");
-    await waitFrame(h.setup, (f) => f.includes("Model manager"));
+    await waitFrame(h.setup, (f) => f.includes("chats") && f.includes("settings"));
+    await h.setup.mockInput.typeText("/rename First");
     h.setup.mockInput.pressEnter();
-    await waitFrame(h.setup, (f) => f.includes("Load Test Chat Model"));
+    await waitFor(() => h.ctx.library.listSessions(10)[0]!.title === "First");
+    await h.setup.mockInput.typeText("/new");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.library.listSessions(10).length === 2);
 
-    await h.setup.mockInput.typeText("8192");
+    let frame = await waitFrame(h.setup, (f) => f.includes("chats") && f.includes("settings"));
+    const toolbarLine = frame.split("\n").findIndex((line) => line.includes("chats") && line.includes("models"));
+    const chatsX = frame.split("\n")[toolbarLine]!.indexOf("chats") + 1;
+    await h.setup.mockMouse.click(chatsX, toolbarLine);
+
+    frame = await waitFrame(h.setup, (f) => f.includes("chats") && f.includes("rename") && f.includes("First"));
+    const sessionLine = frame.split("\n").findIndex((line) => line.includes("First"));
+    const sessionX = frame.split("\n")[sessionLine]!.indexOf("First") + 1;
+    await h.setup.mockMouse.click(sessionX, sessionLine);
+    frame = await waitFrame(h.setup, (f) => f.split("\n")[0]?.includes("First") === true);
+
+    await h.setup.mockInput.typeText("/delete");
     h.setup.mockInput.pressEnter();
-    const next = await waitFrame(h.setup, (f) => f.includes("Evaluation batch size"));
-    assert.match(next, /Evaluation batch size/);
+    frame = await waitFrame(h.setup, (f) => f.includes("Delete session"));
+    const confirmationRow = frame.split("\n").findIndex((line) => line.includes("Cancel") && line.includes("Delete"));
+    assert.ok(confirmationRow >= 0);
+    const deleteX = frame.split("\n")[confirmationRow]!.lastIndexOf("Delete") + 1;
+    await h.setup.mockMouse.click(deleteX, confirmationRow);
+    await waitFor(() => !h.ctx.library.listSessions(10).some((session) => session.title === "First"));
+  } finally {
+    await h.close();
+  }
+});
+
+test("TUI opens settings with the mouse and saves a custom shortcut", async () => {
+  const h = await openTui(110, 32, modelsRoute());
+  try {
+    const frame = await waitFrame(h.setup, (f) => f.includes("+ new") && f.includes("settings"));
+    const toolbarLine = frame.split("\n").findIndex((line) => line.includes("settings") && line.includes("models"));
+    assert.ok(toolbarLine >= 0);
+    const settingsX = frame.split("\n")[toolbarLine]!.indexOf("settings") + 1;
+    await h.setup.mockMouse.click(settingsX, toolbarLine);
+    let settings = await waitFrame(h.setup, (f) => f.includes("Keyboard shortcuts") && f.includes("Appearance"));
+    const shortcutsLine = settings.split("\n").findIndex((line) => line.includes("Keyboard shortcuts"));
+    await h.setup.mockMouse.click(settings.split("\n")[shortcutsLine]!.indexOf("Keyboard shortcuts") + 1, shortcutsLine);
+
+    settings = await waitFrame(h.setup, (f) => f.includes("Shortcut for Help") || (f.includes("Keyboard shortcuts") && f.includes("F1")));
+    if (!settings.includes("Shortcut for Help")) {
+      const helpLine = settings.split("\n").findIndex((line) => line.includes("Help") && line.includes("F1"));
+      assert.ok(helpLine >= 0);
+      await h.setup.mockMouse.click(settings.split("\n")[helpLine]!.indexOf("Help") + 1, helpLine);
+      await waitFrame(h.setup, (f) => f.includes("Shortcut for Help"));
+    }
+    h.setup.mockInput.pressBackspace();
+    h.setup.mockInput.pressBackspace();
+    await h.setup.mockInput.typeText("f10");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.config.tui.keybindings.help === "f10");
+    h.setup.mockInput.pressEscape();
+    await h.setup.flush();
+    await waitFrame(h.setup, (f) => !f.includes("Keyboard shortcuts"));
+
+    h.setup.mockInput.pressKey("F10");
+    await waitFrame(h.setup, (f) => f.includes("Help — LM Terminal"));
+  } finally {
+    await h.close();
+  }
+});
+
+test("TUI creates a custom theme and saves edited color values", async () => {
+  const h = await openTui(110, 32, modelsRoute());
+  try {
+    let frame = await waitFrame(h.setup, (f) => f.includes("settings") && f.includes("chats"));
+    const toolbarLine = frame.split("\n").findIndex((line) => line.includes("settings") && line.includes("models"));
+    await h.setup.mockMouse.click(frame.split("\n")[toolbarLine]!.indexOf("settings") + 1, toolbarLine);
+
+    frame = await waitFrame(h.setup, (f) => f.includes("Appearance") && f.includes("Keyboard shortcuts"));
+    const appearanceLine = frame.split("\n").findIndex((line) => line.includes("Appearance") && line.includes("theme:"));
+    await h.setup.mockMouse.click(frame.split("\n")[appearanceLine]!.indexOf("Appearance") + 1, appearanceLine);
+
+    frame = await waitFrame(h.setup, (f) => f.includes("Create a custom theme"));
+    const createLine = frame.split("\n").findIndex((line) => line.includes("Create a custom theme"));
+    await h.setup.mockMouse.click(frame.split("\n")[createLine]!.indexOf("Create a custom theme") + 1, createLine);
+    await waitFrame(h.setup, (f) => f.includes("Create a custom theme"));
+    await h.setup.mockInput.typeText("soft-red");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.config.theme === "soft-red" && Boolean(h.ctx.config.customThemes["soft-red"]));
+
+    frame = await waitFrame(h.setup, (f) => f.includes("Colors · soft-red") && f.includes("accent"));
+    const accentLine = frame.split("\n").findIndex((line) => line.includes("accent") && line.includes("#"));
+    assert.ok(accentLine >= 0);
+    await h.setup.mockMouse.click(frame.split("\n")[accentLine]!.indexOf("accent") + 1, accentLine);
+    await waitFrame(h.setup, (f) => f.includes("Edit accent · soft-red"));
+    for (let i = 0; i < 7; i++) h.setup.mockInput.pressBackspace();
+    await h.setup.mockInput.typeText("#cc8899");
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => h.ctx.config.customThemes["soft-red"]!.accent === "#cc8899");
+  } finally {
+    await h.close();
+  }
+});
+
+test("TUI model load form shows all settings on one page and submits values", async () => {
+  let loadBody: Record<string, unknown> | null = null;
+  const h = await openTui(110, 34, (req, res) => {
+    if (req.path === "/api/v1/models/load") {
+      loadBody = req.body as Record<string, unknown>;
+      json(res, 200, { type: "llm", instance_id: "inst-42", load_time_seconds: 1.2, status: "loaded", load_config: {} });
+      return;
+    }
+    modelsRoute()(req, res);
+  });
+  try {
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    h.setup.mockInput.pressKey("F2");
+    await waitFrame(h.setup, (f) => f.includes("Model manager") && f.includes("Test Chat Model"));
+    h.setup.mockInput.pressEnter();
+    let frame = await waitFrame(h.setup, (f) => f.includes("Load Test Chat Model") && f.includes("CPU Thread Pool Size"));
+    assert.match(frame, /Context Length/);
+    assert.match(frame, /set in LM Studio desktop; not in its API/);
+    assert.match(frame, /Evaluation Batch Size/);
+    assert.match(frame, /Max Concurrent Predictions/);
+    assert.match(frame, /Flash Attention/);
+    assert.match(frame, /Offload KV Cache to GPU/);
+    assert.match(frame, /TTL Seconds/);
+    assert.match(frame, /Cancel/);
+    assert.match(frame, /Load Model/);
+
+    await h.setup.mockInput.typeText("999999");
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("Load Test Chat Model") && f.includes("cannot exceed this model's maximum"));
+    for (let i = 0; i < 6; i++) h.setup.mockInput.pressBackspace();
+    await h.setup.mockInput.typeText("8192");
+    await h.setup.flush();
+
+    await h.setup.mockInput.pressArrow("down");
+    await h.setup.flush();
+    await h.setup.mockInput.pressArrow("down");
+    await h.setup.flush();
+    await h.setup.mockInput.typeText("2");
+    await h.setup.flush();
+    await h.setup.mockInput.pressArrow("down");
+    await h.setup.flush();
+    await h.setup.mockInput.pressArrow("right");
+    await h.setup.flush();
+    frame = await waitFrame(h.setup, (f) => f.includes("Flash Attention") && f.includes("‹ on ›"));
+
+    const kvLine = frame.split("\n").findIndex((line) => line.includes("Offload KV Cache to GPU"));
+    assert.ok(kvLine >= 0);
+    await h.setup.mockMouse.click(frame.split("\n")[kvLine]!.indexOf("Offload KV Cache") + 1, kvLine);
+    await waitFrame(h.setup, (f) => {
+      const line = f.split("\n").find((row) => row.includes("Offload KV Cache to GPU"));
+      return line !== undefined && line.includes("‹ on ›");
+    });
+
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("Loaded Test Chat Model"));
+    assert.deepEqual(loadBody, {
+      model: "test/chat-model",
+      context_length: 8192,
+      parallel: 2,
+      flash_attention: true,
+      offload_kv_cache_to_gpu: true,
+      echo_load_config: true,
+    });
   } finally {
     await h.close();
   }
@@ -220,7 +392,7 @@ test("TUI slash palette completes a command and slash commands manage the active
     modelsRoute()(req, res);
   });
   try {
-    await waitFrame(h.setup, (f) => f.includes("Test Chat Model") && f.includes("online"));
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
 
     await h.setup.mockInput.typeText("/mo");
     const palette = await waitFrame(h.setup, (f) => f.includes("model") && f.includes("models"));
@@ -270,7 +442,7 @@ test("TUI slash palette completes a command and slash commands manage the active
 test("TUI Ctrl+C needs a second press to quit while idle", async () => {
   const h = await openTui(100, 30, modelsRoute());
   try {
-    await waitFrame(h.setup, (f) => f.includes("LM TERMINAL") && f.includes("Test Chat Model") && f.includes("online"));
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online") && f.includes("chats"));
     let exited = false;
     void h.app.waitForExit().then(() => {
       exited = true;
@@ -309,7 +481,7 @@ test("TUI Ctrl+C during generation cancels it and keeps the partial answer", asy
     json(res, 404, { error: { type: "not_found", message: req.path } });
   });
   try {
-    await waitFrame(h.setup, (f) => f.includes("Test Chat Model") && f.includes("online"));
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
     h.setup.mockInput.pressTab();
     h.setup.mockInput.pressTab();
     h.setup.mockInput.pressEnter();

@@ -319,6 +319,8 @@ export class LmStudioClient {
     if (options.flashAttention !== undefined) body.flash_attention = options.flashAttention;
     if (options.numExperts !== undefined) body.num_experts = options.numExperts;
     if (options.offloadKvCacheToGpu !== undefined) body.offload_kv_cache_to_gpu = options.offloadKvCacheToGpu;
+    if (options.maxParallelPredictions !== undefined) body.parallel = options.maxParallelPredictions;
+    if (options.ttlSeconds !== undefined) body.ttl_seconds = options.ttlSeconds;
     if (options.echoLoadConfig !== undefined) body.echo_load_config = options.echoLoadConfig;
     return this.requestJson<LoadModelResult>("/api/v1/models/load", {
       method: "POST",

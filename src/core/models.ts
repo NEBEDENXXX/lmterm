@@ -134,6 +134,12 @@ export class ModelManager {
     if (options.numExperts !== undefined && (!Number.isInteger(options.numExperts) || options.numExperts < 1)) {
       throw new UsageError("num_experts must be a positive integer.");
     }
+    if (options.maxParallelPredictions !== undefined && (!Number.isInteger(options.maxParallelPredictions) || options.maxParallelPredictions < 1)) {
+      throw new UsageError("parallel must be a positive integer.");
+    }
+    if (options.ttlSeconds !== undefined && (!Number.isInteger(options.ttlSeconds) || options.ttlSeconds < 1)) {
+      throw new UsageError("ttl must be a positive integer.");
+    }
   }
 
   async load(identifier: string, options: LoadModelOptions = {}, signal?: AbortSignal): Promise<LoadOutcome> {
@@ -157,6 +163,8 @@ export class ModelManager {
     const bin = requireLmsBinary(this.paths, this.lmsBinaryConfig);
     const args = ["load", model.key, "--gpu", options.gpuOffload!, "--yes"];
     if (options.contextLength !== undefined) args.push("--context-length", String(options.contextLength));
+    if (options.maxParallelPredictions !== undefined) args.push("--parallel", String(options.maxParallelPredictions));
+    if (options.ttlSeconds !== undefined) args.push("--ttl", String(options.ttlSeconds));
     if (signal?.aborted) throw new ConfigError("Load cancelled.");
     const started = performance.now();
     await runLms(bin, args, { timeoutMs: 0 });
