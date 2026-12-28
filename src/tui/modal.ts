@@ -473,6 +473,11 @@ export class ModalHost {
         this.cancel();
         return true;
       }
+      if (key.name === "return" || key.name === "kpenter" || key.name === "linefeed") {
+        key.preventDefault();
+        this.submitInput();
+        return true;
+      }
       return false;
     }
     if (state.kind === "confirm") {

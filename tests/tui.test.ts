@@ -191,6 +191,24 @@ test("TUI F1 opens help and Escape closes it; F2 lists models", async () => {
   }
 });
 
+test("TUI submits the context length input with Enter and advances the model load flow", async () => {
+  const h = await openTui(110, 32, modelsRoute());
+  try {
+    await waitFrame(h.setup, (f) => f.includes("Test Chat Model") && f.includes("online"));
+    h.setup.mockInput.pressKey("F2");
+    await waitFrame(h.setup, (f) => f.includes("Model manager"));
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("Load Test Chat Model"));
+
+    await h.setup.mockInput.typeText("8192");
+    h.setup.mockInput.pressEnter();
+    const next = await waitFrame(h.setup, (f) => f.includes("Evaluation batch size"));
+    assert.match(next, /Evaluation batch size/);
+  } finally {
+    await h.close();
+  }
+});
+
 test("TUI slash palette completes a command and slash commands manage the active session", async () => {
   let chatCalls = 0;
   const h = await openTui(110, 32, (req, res) => {

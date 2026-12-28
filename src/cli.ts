@@ -43,6 +43,7 @@ registerChat(program);
 
 program
   .command("tui", { isDefault: true })
+  .alias("start")
   .description("Open the LM Terminal full-screen terminal interface (default when run without a command)")
   .action(async (_opts, cmd: Command) => {
     const globals = cmd.optsWithGlobals() as GlobalOptions;

@@ -82,6 +82,10 @@ test("CLI help, version and non-TTY guidance follow the exit code contract", asy
     assert.equal(tui.code, 2);
     assert.match(tui.stderr, /interactive terminal/);
 
+    const start = await cli(env, ["start"]);
+    assert.equal(start.code, 2);
+    assert.match(start.stderr, /interactive terminal/);
+
     const tuiJson = await cli(env, ["--json"]);
     assert.equal(tuiJson.code, 2);
     const payload = parseJson<{ ok: boolean; error: { code: string; usage: boolean } }>(tuiJson.stdout);

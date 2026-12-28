@@ -28,22 +28,33 @@
 
 ## Запустить LM Terminal
 
-В другом окне терминала:
+Для запуска из любого каталога один раз добавьте команду `lmterm` в пользовательскую папку `~/.local/bin`:
 
 ```sh
 cd ~/Projects/lmterm
-npm start
+npm_config_prefix="$HOME/.local" npm link
 ```
 
-Откроется полноэкранный интерфейс чата. Это команда для текущей копии из исходников; устанавливать `lmterm` глобально не нужно.
+В этом аккаунте `~/.local/bin` уже добавляется в `PATH` через `~/.bashrc`. Откройте новое окно терминала, если команда пока не находится.
 
-Если интерфейс не нужен, можно пользоваться CLI прямо из папки проекта:
+Теперь открыть полноэкранный чат можно просто командой:
 
 ```sh
-cd ~/Projects/lmterm
-node dist/cli.js server status
-node dist/cli.js doctor
-node dist/cli.js models list
+lmterm
+```
+
+То же самое можно написать явно:
+
+```sh
+lmterm start
+```
+
+Если интерфейс не нужен, используйте CLI из любого каталога:
+
+```sh
+lmterm server status
+lmterm doctor
+lmterm models list
 ```
 
 ## Если моделей пока нет

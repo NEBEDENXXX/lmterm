@@ -22,20 +22,20 @@ A terminal-first client and CLI for [LM Studio](https://lmstudio.ai) and llmster
 
 ## Install
 
-From a clone of this repository:
+From a clone of this repository on Linux:
 
 ```sh
 npm ci
 npm run build
-npm link          # or: npm install -g .
+npm_config_prefix="$HOME/.local" npm link
 lmterm --version
 ```
 
-The `lmterm` executable is `dist/cli.js`. The `prepare` script builds the project automatically when installed as a dependency or via `npm install -g .`.
+This creates a user-local `lmterm` command in `~/.local/bin` without requiring `sudo`. Ensure `~/.local/bin` is on `PATH` (the current user's `.bashrc` already adds it; open a new terminal afterward if needed). The `lmterm` executable is `dist/cli.js`.
 
 ## Quick start
 
-For the project checkout and a step-by-step guide, see [Простая инструкция](docs/quick-start-for-beginners.md). On Linux with the default LM Studio CLI location, start the API server with `~/.lmstudio/bin/lms server start`; launch LM Terminal from this repository with `cd ~/Projects/lmterm && npm start`.
+For the project checkout and a step-by-step guide, see [Простая инструкция](docs/quick-start-for-beginners.md). After the one-time user-local install below, start the API server with `lmterm server start` (or `~/.lmstudio/bin/lms server start`) and open the TUI with `lmterm` or `lmterm start`.
 
 ```sh
 lmterm                                   # open the TUI (interactive terminal required)
