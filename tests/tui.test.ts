@@ -560,10 +560,10 @@ test("TUI creates a custom theme and saves edited color values", async () => {
     h.setup.mockInput.pressEnter();
     await waitFor(() => h.ctx.config.theme === "soft-red" && Boolean(h.ctx.config.customThemes["soft-red"]));
 
-    frame = await waitFrame(h.setup, (f) => f.includes("Colors · soft-red") && f.includes("accent"));
-    const accentLine = frame.split("\n").findIndex((line) => line.includes("accent") && line.includes("#"));
-    assert.ok(accentLine >= 0);
-    await h.setup.mockMouse.click(frame.split("\n")[accentLine]!.indexOf("accent") + 1, accentLine);
+    frame = await waitFrame(h.setup, (f) => f.includes("Colors · soft-red") && f.includes("bg  #"));
+    for (let i = 0; i < 9; i++) h.setup.mockInput.pressArrow("down");
+    frame = await waitFrame(h.setup, (f) => /▌ accent\s+#/.test(f));
+    h.setup.mockInput.pressEnter();
     await waitFrame(h.setup, (f) => f.includes("Edit accent · soft-red"));
     for (let i = 0; i < 7; i++) h.setup.mockInput.pressBackspace();
     await h.setup.mockInput.typeText("#cc8899");
@@ -657,15 +657,15 @@ test("TUI slash palette completes a command and slash commands manage the active
     await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
 
     await h.setup.mockInput.typeText("/");
-    let all = await waitFrame(h.setup, (f) => /of \d+/.test(f) && f.includes("/help"));
-    assert.match(all, /1-\d+ of \d+/);
-    assert.doesNotMatch(all, /\/quit/);
+    let all = await waitFrame(h.setup, (f) => /\d+\/\d+/.test(f) && f.includes("/help"));
+    assert.match(all, /1\/\d+/);
+    assert.match(all, /▌ \/help/);
     const helpLine = all.split("\n").findIndex((line) => line.includes("/help"));
     const newLine = all.split("\n").findIndex((line) => line.includes("/new "));
     assert.equal(newLine, helpLine + 2);
     h.setup.mockInput.pressArrow("up");
-    all = await waitFrame(h.setup, (f) => f.includes("/quit"));
-    assert.match(all, /of \d+/);
+    all = await waitFrame(h.setup, (f) => /▌ \/quit/.test(f));
+    assert.match(all, /\d+\/\d+/);
     h.setup.mockInput.pressEscape();
     await h.setup.flush();
 

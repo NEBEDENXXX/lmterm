@@ -19,7 +19,7 @@ import {
 import { buildContext, closeContext, type AppContext, type GlobalOptions } from "../cli/context.js";
 import { buildSyntaxStyle } from "./theme.js";
 import { ModalHost, type ModalItem, type ListModalOptions, type InputModalOptions, type ConfirmModalOptions, type FormField } from "./modal.js";
-import { clearChildren, clamp, plainStyled, styled, type ChunkPart } from "./widgets.js";
+import { clearChildren, clamp, mixHex, plainStyled, styled, type ChunkPart } from "./widgets.js";
 import {
   DEFAULT_TUI_KEYBINDINGS,
   REASONING_MODES,
@@ -192,22 +192,6 @@ function wrapRows(text: string, width: number, limit: number): { index: number; 
   }
   if (out.length === 0) out.push({ index: 0, text: "" });
   return out;
-}
-
-function parseHex(color: string): [number, number, number] | null {
-  const value = color.trim().replace(/^#/, "");
-  if (!/^[0-9a-f]{3}$/i.test(value) && !/^[0-9a-f]{6}$/i.test(value)) return null;
-  const full = value.length === 3 ? value.split("").map((ch) => ch + ch).join("") : value;
-  return [parseInt(full.slice(0, 2), 16), parseInt(full.slice(2, 4), 16), parseInt(full.slice(4, 6), 16)];
-}
-
-function mixHex(from: string, to: string, amount: number): string {
-  const a = parseHex(from);
-  const b = parseHex(to);
-  if (!a || !b) return from;
-  const t = Math.max(0, Math.min(1, amount));
-  const channel = (index: number) => Math.round(a[index]! + (b[index]! - a[index]!) * t).toString(16).padStart(2, "0");
-  return `#${channel(0)}${channel(1)}${channel(2)}`;
 }
 
 function clipLine(text: string, width: number): string {
@@ -427,7 +411,6 @@ export class TuiApp {
   private slashMatches: SlashCommandDef[] = [];
   private slashIndex = 0;
   private slashOpen = false;
-  private slashScroll = 0;
   private slashQuery = "";
 
   private disposed = false;
@@ -1380,7 +1363,9 @@ export class TuiApp {
     }
     let selectedRow: TextRenderable | null = null;
     this.sidebarRows.forEach((row, index) => {
-      const selected = index === this.sessionIndex && this.focus === "sessions";
+      const listFocused = this.focus === "sessions";
+      const selected = index === this.sessionIndex && listFocused;
+      const fade = selected || !listFocused ? 0 : Math.min(0.72, Math.abs(index - this.sessionIndex) * 0.14);
       const indent = "  ".repeat(row.depth);
       let normal;
       let text: string;
@@ -1388,19 +1373,20 @@ export class TuiApp {
         const count = this.sessions.filter((session) => session.folderId === row.id).length;
         const arrow = row.collapsed ? "▸" : "▾";
         text = padEndDisplay(`${indent}${arrow} ${truncate(row.label, Math.max(4, inner - 6))} ${count}`, inner);
-        normal = plainStyled(text, { fg: selected ? c.selectedFg : c.text, bg: selected ? c.selectedBg : undefined, bold: true });
+        normal = plainStyled(text, { fg: selected ? c.selectedFg : mixHex(c.text, c.panel, fade), bg: selected ? c.selectedBg : undefined, bold: selected });
       } else {
         const active = row.id === this.activeSessionId;
         const marker = selected ? "› " : active ? "• " : "  ";
         const pin = row.pinned ? "★ " : "";
         const titleWidth = Math.max(4, inner - stringWidth(indent) - stringWidth(marker) - stringWidth(pin));
-        text = padEndDisplay(`${indent}${marker}${pin}${truncate(row.label, titleWidth)}`, inner);
+        const title = truncate(row.label, titleWidth);
+        text = padEndDisplay(`${indent}${marker}${pin}${title}`, inner);
         normal = selected
           ? plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true })
           : styled([
-              [`${indent}${marker}`, { fg: active ? c.accent : c.dim }],
-              [`${pin}${truncate(row.label, titleWidth)}`, { fg: active ? c.text : c.muted, bold: active }],
-              [" ".repeat(Math.max(0, inner - stringWidth(indent) - stringWidth(marker) - stringWidth(pin) - stringWidth(truncate(row.label, titleWidth)))), { fg: c.muted }],
+              [`${indent}${marker}`, { fg: active ? mixHex(c.accent, c.panel, fade * 0.5) : c.dim }],
+              [`${pin}${title}`, { fg: mixHex(active ? c.text : c.muted, c.panel, active ? fade * 0.4 : fade), bold: active }],
+              [" ".repeat(Math.max(0, inner - stringWidth(indent) - stringWidth(marker) - stringWidth(pin) - stringWidth(title))), { fg: c.muted }],
             ]);
       }
       const hovered = plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true });
@@ -1721,8 +1707,12 @@ export class TuiApp {
     const c = this.colors;
     const index = this.drawerRows.length;
     this.drawerRows.push({ select: onClick });
-    const selected = this.drawerTab !== "models" && this.drawerTab !== "system" && this.focus === "system" && index === this.drawerRowIndex;
-    const normal = selected ? plainStyled(text, { fg: c.selectedFg, bg: c.accentSoft, bold: true }) : plainStyled(text, options);
+    const listFocused = this.drawerTab !== "models" && this.drawerTab !== "system" && this.focus === "system";
+    const selected = listFocused && index === this.drawerRowIndex;
+    const fade = selected || !listFocused ? 0 : Math.min(0.72, Math.abs(index - this.drawerRowIndex) * 0.14);
+    const normal = selected
+      ? plainStyled(text, { fg: c.selectedFg, bg: c.selectedBg, bold: true })
+      : plainStyled(text, { ...options, fg: mixHex(options.fg, c.panel, fade) });
     const row = new TextRenderable(this.renderer, {
       id: `lmterm-drawer-row-${id}`,
       content: normal,
@@ -2299,7 +2289,6 @@ export class TuiApp {
       if (name === "home") {
         key.preventDefault();
         this.slashIndex = 0;
-        this.slashScroll = 0;
         this.renderSlashPalette();
         return;
       }
@@ -3027,7 +3016,6 @@ export class TuiApp {
     this.slashMatches = commands.filter((command) => [command.name, ...(command.aliases ?? [])].some((name) => name.startsWith(query)));
     if (query !== this.slashQuery) {
       this.slashIndex = 0;
-      this.slashScroll = 0;
       this.slashQuery = query;
     }
     this.slashIndex = clamp(this.slashIndex, 0, Math.max(0, this.slashMatches.length - 1));
@@ -3039,11 +3027,10 @@ export class TuiApp {
     if (!this.slashOpen || !this.slashBox || !this.slashText) return;
     const c = this.colors;
     const total = this.slashMatches.length;
-    const rows = Math.max(2, Math.min(12, Math.floor(((this.renderer.height || 24) - 13) / 2), total || 1));
-    if (this.slashIndex < this.slashScroll) this.slashScroll = this.slashIndex;
-    if (this.slashIndex >= this.slashScroll + rows) this.slashScroll = this.slashIndex - rows + 1;
-    this.slashScroll = clamp(this.slashScroll, 0, Math.max(0, total - rows));
-    const visible = this.slashMatches.slice(this.slashScroll, this.slashScroll + rows);
+    const heightRoom = Math.max(1, Math.floor(((this.renderer.height || 24) - 13) / 2));
+    const rows = total === 0 ? 0 : Math.max(1, Math.min(12, heightRoom, total));
+    const center = Math.floor(rows / 2);
+    const start = this.slashIndex - center;
     const width = Math.max(16, (this.renderer.width || 80) - this.leftWidth() - 6);
     const compact = width < 46;
     const lines: ChunkPart[] = [];
@@ -3051,38 +3038,41 @@ export class TuiApp {
       if (lines.length > 0) lines.push(["\n", {}]);
       lines.push(...chunks);
     };
-    const range = total === 0 ? "no matches" : `${this.slashScroll + 1}-${this.slashScroll + visible.length} of ${total}`;
+    const range = total === 0 ? "no matches" : `${this.slashIndex + 1}/${total}`;
     pushLine([[" /", { fg: c.accent, bold: true }], [`${this.slashQuery}`, { fg: c.text }], [`  ${range}`, { fg: c.dim }]]);
     if (total === 0) {
       pushLine([["  no command matches — Esc closes, /help lists everything", { fg: c.warning }]]);
     }
-    visible.forEach((command, index) => {
-      const absolute = this.slashScroll + index;
-      const distance = Math.abs(absolute - this.slashIndex);
-      const selected = distance === 0;
-      const fade = selected ? 0 : Math.min(0.72, distance * 0.14);
-      const nameColor = selected ? c.selectedFg : mixHex(c.text, c.bg, fade);
-      const descColor = selected ? c.selectedFg : mixHex(c.muted, c.bg, Math.min(0.85, fade + 0.14));
-      const marker = selected ? "▌ " : "  ";
-      const name = `/${command.name}${command.args ? ` ${command.args}` : ""}`;
-      const nameText = truncate(name, Math.max(10, width - (compact ? 2 : 30)));
-      const chunks: ChunkPart[] = [
-        [marker, { fg: selected ? c.accent : c.dim, bg: selected ? c.selectedBg : undefined, bold: selected }],
-        [nameText, { fg: nameColor, bg: selected ? c.selectedBg : undefined, bold: selected }],
-      ];
-      let used = stringWidth(marker) + stringWidth(nameText);
-      if (!compact) {
-        const desc = truncate(command.description, Math.max(10, width - used - 4));
-        chunks.push([`  ${desc}`, { fg: descColor, bg: selected ? c.selectedBg : undefined }]);
-        used += 2 + stringWidth(desc);
+    for (let slot = 0; slot < rows; slot++) {
+      const absolute = ((start + slot) % total + total) % total;
+      const command = this.slashMatches[absolute]!;
+      {
+        const distance = Math.abs(slot - center);
+        const selected = absolute === this.slashIndex;
+        const fade = selected ? 0 : Math.min(0.72, distance * 0.14);
+        const nameColor = selected ? c.selectedFg : mixHex(c.text, c.panel, fade);
+        const descColor = selected ? c.selectedFg : mixHex(c.muted, c.panel, Math.min(0.85, fade + 0.14));
+        const marker = selected ? "▌ " : "  ";
+        const name = `/${command.name}${command.args ? ` ${command.args}` : ""}`;
+        const nameText = truncate(name, Math.max(10, width - (compact ? 2 : 30)));
+        const chunks: ChunkPart[] = [
+          [marker, { fg: selected ? c.accent : c.dim, bg: selected ? c.selectedBg : undefined, bold: selected }],
+          [nameText, { fg: nameColor, bg: selected ? c.selectedBg : undefined, bold: selected }],
+        ];
+        let used = stringWidth(marker) + stringWidth(nameText);
+        if (!compact) {
+          const desc = truncate(command.description, Math.max(10, width - used - 4));
+          chunks.push([`  ${desc}`, { fg: descColor, bg: selected ? c.selectedBg : undefined }]);
+          used += 2 + stringWidth(desc);
+        }
+        if (selected && used < width) chunks.push([" ".repeat(width - used), { bg: c.selectedBg }]);
+        pushLine(chunks);
       }
-      if (selected && used < width) chunks.push([" ".repeat(width - used), { bg: c.selectedBg }]);
-      pushLine(chunks);
-      if (index !== visible.length - 1) pushLine([[" ", {}]]);
-    });
+      if (slot !== rows - 1) pushLine([[" ", {}]]);
+    }
     pushLine([["  ↑↓/PgUp/PgDn select · Tab complete · Enter run · Esc close", { fg: c.dim }]]);
     this.slashText.content = styled(lines);
-    const height = visible.length === 0 ? 3 : visible.length * 2 + 1;
+    const height = rows > 0 ? rows * 2 + 1 : 3;
     this.slashText.height = height;
     this.slashBox.height = height;
     this.slashBox.visible = true;
@@ -3093,7 +3083,6 @@ export class TuiApp {
     this.slashOpen = false;
     this.slashMatches = [];
     this.slashIndex = 0;
-    this.slashScroll = 0;
     this.slashQuery = "";
     this.slashBox.visible = false;
     this.slashBox.height = 0;

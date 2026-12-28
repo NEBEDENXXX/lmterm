@@ -8,9 +8,10 @@ import {
   type MouseEvent,
   type RenderContext,
 } from "@opentui/core";
+import stringWidth from "string-width";
 import type { ThemeColors } from "../config/config.js";
 import { padEndDisplay, truncate } from "../util/format.js";
-import { clearChildren, clamp, plainStyled, styled } from "./widgets.js";
+import { clearChildren, clamp, mixHex, plainStyled, styled, type ChunkPart } from "./widgets.js";
 
 export interface ModalItem {
   id: string;
@@ -779,49 +780,76 @@ export class ModalHost {
     const state = this.current;
     const { opts } = state;
     const items = opts.items;
+    const c = this.colors;
     const inner = this.innerWidth();
     clearChildren(this.body);
 
     if (items.length === 0) {
       const empty = new TextRenderable(this.ctx, {
         id: "lmterm-modal-empty",
-        content: plainStyled(opts.emptyText ?? "Nothing to show.", { fg: this.colors.muted }),
+        content: plainStyled(opts.emptyText ?? "Nothing to show.", { fg: c.muted }),
         width: "100%",
         height: "auto",
         wrapMode: "word",
       });
       this.body.add(empty);
       if (opts.subtitle) {
-        this.subtitleText.content = plainStyled(` ${opts.subtitle}`, { fg: this.colors.muted });
+        this.subtitleText.content = plainStyled(` ${opts.subtitle}`, { fg: c.muted });
         this.subtitleText.visible = true;
       }
       return;
     }
 
     state.selected = clamp(state.selected, 0, items.length - 1);
-    const visible = Math.max(1, Math.min(state.visible, items.length));
-    const start = clamp(state.selected - Math.floor(visible / 2), 0, Math.max(0, items.length - visible));
-    const end = Math.min(items.length, start + visible);
+    const heightRoom = Math.max(1, Math.floor(((this.ctx.height || 24) - 8) / 2));
+    const rows = Math.max(1, Math.min(state.visible, heightRoom, items.length));
+    state.visible = rows;
+    const center = Math.floor(rows / 2);
+    const start = state.selected - center;
+    const wrapIndex = (index: number) => ((index % items.length) + items.length) % items.length;
 
-    for (let i = start; i < end; i++) {
+    const addSpacer = (id: string) => {
+      this.body.add(new TextRenderable(this.ctx, {
+        id,
+        content: plainStyled(" ", { fg: c.dim }),
+        width: "100%",
+        height: 1,
+        wrapMode: "none",
+      }));
+    };
+
+    for (let slot = 0; slot < rows; slot++) {
+      const i = wrapIndex(start + slot);
       const item = items[i]!;
       const selected = i === state.selected;
-      const prefix = selected ? "› " : "  ";
-      const rest = items.length > 0 ? `${item.label}${item.hint ? `  ${item.hint}` : ""}` : "";
-      const clipped = truncate(rest, Math.max(0, inner - 2));
-      const rowText = padEndDisplay(`${prefix}${clipped}`, inner);
+      const distance = Math.abs(slot - center);
+      const fade = Math.min(0.72, distance * 0.14);
+      const bodyWidth = Math.max(0, inner - 2);
+      const labelText = truncate(item.label, bodyWidth);
+      const room = bodyWidth - stringWidth(labelText);
+      const hintText = item.hint && room > 2 ? truncate(item.hint, room - 2) : "";
+      const used = 2 + stringWidth(labelText) + (hintText ? 2 + stringWidth(hintText) : 0);
+      const pad = Math.max(0, inner - used);
       let content;
       if (selected) {
-        content = plainStyled(rowText, { fg: this.colors.selectedFg, bg: this.colors.selectedBg, bold: true });
-      } else if (item.disabled) {
-        content = styled([
-          [rowText, { fg: this.colors.dim }],
-        ]);
+        const parts: ChunkPart[] = [
+          ["▌ ", { fg: c.accent, bg: c.selectedBg, bold: true }],
+          [labelText, { fg: c.selectedFg, bg: c.selectedBg, bold: true }],
+        ];
+        if (hintText) parts.push([`  ${hintText}`, { fg: c.selectedFg, bg: c.selectedBg }]);
+        parts.push([" ".repeat(pad), { bg: c.selectedBg }]);
+        content = styled(parts);
       } else {
-        content = styled([
-          [prefix, { fg: this.colors.dim }],
-          [padEndDisplay(clipped, Math.max(0, inner - 2)), { fg: this.colors.text }],
-        ]);
+        const labelColor = item.disabled
+          ? mixHex(c.dim, c.panelAlt, Math.min(0.9, fade + 0.15))
+          : mixHex(c.text, c.panelAlt, fade);
+        const hintColor = mixHex(c.muted, c.panelAlt, Math.min(0.85, fade + 0.14));
+        const parts: ChunkPart[] = [
+          ["  ", { fg: c.dim }],
+          [labelText, { fg: labelColor }],
+        ];
+        if (hintText) parts.push([`  ${hintText}`, { fg: hintColor }]);
+        content = styled(parts);
       }
       const row = new TextRenderable(this.ctx, {
         id: `lmterm-modal-row-${i}`,
@@ -836,12 +864,13 @@ export class ModalHost {
         },
       });
       this.body.add(row);
+      if (slot !== rows - 1) addSpacer(`lmterm-modal-gap-${slot}`);
     }
 
-    if (opts.subtitle || items.length > visible) {
-      const range = items.length > visible ? `[${start + 1}-${end}/${items.length}] ` : "";
+    const range = items.length > rows ? `[${state.selected + 1}/${items.length}] ` : "";
+    if (opts.subtitle || range) {
       const text = `${range}${opts.subtitle ?? ""}`.trim();
-      this.subtitleText.content = plainStyled(` ${text}`, { fg: this.colors.muted });
+      this.subtitleText.content = plainStyled(` ${text}`, { fg: c.muted });
       this.subtitleText.visible = text.length > 0;
     }
   }
@@ -868,11 +897,8 @@ export class ModalHost {
     if (items.length === 0) return;
     let index = state.selected;
     for (let step = 0; step < items.length; step++) {
-      index = clamp(index + delta, 0, items.length - 1);
+      index = ((index + delta) % items.length + items.length) % items.length;
       if (!items[index]!.disabled) break;
-      if ((delta < 0 && index === 0) || (delta > 0 && index === items.length - 1)) {
-        break;
-      }
     }
     if (index !== state.selected) {
       state.selected = index;
