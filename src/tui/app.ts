@@ -59,6 +59,7 @@ import {
   presetFromSession,
 } from "../core/presets.js";
 import { describeIntegrationPolicy, readConfiguredMcpPlugins } from "../core/mcp.js";
+import { hfModelUrl, looksChatCapable, searchHuggingFaceModels, type HfModel } from "../core/huggingface.js";
 import { createSessionWithDefaults } from "../core/session.js";
 import { sessionToMarkdown, writeSessionMarkdown } from "../core/export.js";
 import type { SystemSnapshot } from "../core/monitor.js";
@@ -153,6 +154,12 @@ const MODEL_TYPE_LABEL: Record<string, string> = { llm: "LLM", embedding: "Embed
 function clockTime(ms: number): string {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function compactCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(value);
 }
 
 function wrapText(text: string, width: number): string {
@@ -1661,6 +1668,8 @@ export class TuiApp {
     this.addDrawerAction("manage", "models-manage", () => this.openModelManager(this.activeSession.model ?? undefined));
     this.addDrawerAction("refresh", "models-refresh", () => void this.refreshModels({ announce: true }));
     this.addDrawerAction("download", "models-download", () => this.promptDownloadModel());
+    this.addDrawerAction("hf search", "models-hf", () => this.openHfSearch());
+    this.addDrawerAction("downloads", "models-downloads", () => this.openDownloadsCenter());
   }
 
   private addDrawerRow(id: string, text: string, options: { fg: string; bold?: boolean }, onClick: () => void): TextRenderable {
@@ -2459,6 +2468,8 @@ export class TuiApp {
       "  /download [model] /preset [name] /params /param <name> [value]",
       "  /system [prompt] /reasoning <mode> /status /sessions /search [query]",
       "  /rename [title] /delete /export [path] /copy /mcp /settings /refresh /quit",
+      "  /folder [name] /move [folder] /pin /sort [updated|created|title] /skills",
+      "  /message /thinking [n] /branch [n] /palette",
       "  /server status | /server start | /server stop",
       "",
       "NAVIGATION",
@@ -2481,6 +2492,7 @@ export class TuiApp {
       "",
       "MODELS DRAWER",
       `  Click or Enter use the highlighted model for this session · ${this.shortcutLabel("modelManager")} manage models`,
+      `  ${this.shortcutLabel("searchModels")} search Hugging Face · ${this.shortcutLabel("downloads")} downloads center · hf / downloads buttons below`,
       "",
       "MODEL MANAGER",
       "  Enter load (unloaded) or unload (loaded) · d download a model · r refresh",
@@ -3781,6 +3793,9 @@ export class TuiApp {
       { id: "search", label: "Search sessions", description: "Search titles and message text", group: "Chat", binding: "search", run: () => this.openSearchModal() },
       { id: "export", label: "Export chat", description: "Save this chat as Markdown", group: "Chat", binding: "export", run: () => this.openExportModal() },
       { id: "model-picker", label: "Choose model", description: "Pick the model for this session", group: "Models", binding: "modelPicker", run: () => this.openModelPicker() },
+      { id: "choose-model", label: "Choose model (alt)", description: "Pick the model with the secondary shortcut", group: "Models", binding: "chooseModel", run: () => this.openModelPicker() },
+      { id: "search-models", label: "Search Hugging Face", description: "Find models on Hugging Face and download them through LM Studio", group: "Models", binding: "searchModels", run: () => this.openHfSearch() },
+      { id: "downloads", label: "Downloads", description: "Recent model downloads and their progress", group: "Models", binding: "downloads", run: () => this.openDownloadsCenter() },
       { id: "model-manager", label: "Model manager", description: "Load, unload and download models", group: "Models", binding: "modelManager", run: () => this.openModelManager() },
       { id: "refresh", label: "Refresh models", description: "Reconnect to LM Studio and reload the list", group: "Models", binding: "refresh", run: () => void this.refreshModels({ announce: true }) },
       { id: "presets", label: "Presets", description: "Apply or manage saved presets", group: "Settings", binding: "presets", run: () => this.openPresetsModal() },
@@ -4350,6 +4365,109 @@ export class TuiApp {
       this.notify(errorMessage(err), "error");
     }
     if (reopenParams) this.openParamsModal();
+  }
+
+  private openHfSearch(initialQuery = ""): void {
+    this.openInputModal({
+      title: "Search Hugging Face",
+      label: "Model name or author (gguf models work best with LM Studio):",
+      initialValue: initialQuery,
+      placeholder: "e.g. qwen2.5 coder gguf",
+      help: "Enter search · Esc cancel",
+      validate: (value) => (value.trim().length < 2 ? "Type at least two characters." : null),
+      onSubmit: (value) => void this.runHfSearch(value.trim()),
+    });
+  }
+
+  private async runHfSearch(query: string): Promise<void> {
+    this.notify(`Searching Hugging Face for “${query}”…`, "info", 3000);
+    try {
+      const results = await searchHuggingFaceModels(query, { limit: 20 });
+      if (this.disposed) return;
+      if (results.length === 0) {
+        this.notify(`Hugging Face returned no models for “${query}”.`, "warning", 5000);
+        this.openHfSearch(query);
+        return;
+      }
+      const items: ModalItem[] = results.map((model) => ({
+        id: model.id,
+        label: `${looksChatCapable(model) ? "●" : "○"} ${model.id}${model.gated ? "  · gated" : ""}`,
+        hint: `${compactCount(model.downloads)} downloads · ${compactCount(model.likes)} likes`,
+      }));
+      this.openListModal({
+        title: "Hugging Face models",
+        subtitle: `Sorted by downloads · ${hfModelUrl(results[0]!.id)}`,
+        items,
+        maxVisible: 12,
+        help: "Enter download · Esc back",
+        onSelect: (item) => {
+          const model = results.find((entry) => entry.id === item.id);
+          if (model) this.confirmHfDownload(model, query);
+        },
+        onClose: () => this.openHfSearch(query),
+      });
+    } catch (err) {
+      if (this.disposed) return;
+      this.notify(`Hugging Face search failed: ${errorMessage(err)}`, "error", 8000);
+      this.openHfSearch(query);
+    }
+  }
+
+  private confirmHfDownload(model: HfModel, query: string): void {
+    const lines = [
+      `${model.id}`,
+      `${compactCount(model.downloads)} downloads · ${compactCount(model.likes)} likes${model.gated ? " · gated repository" : ""}`,
+      "",
+      "LM Studio downloads this repository with its own downloader and adds it to the model list.",
+      "LM Studio has no cancel endpoint, so a started download can only be paused inside LM Studio.",
+    ];
+    this.openConfirmModal({
+      title: "Download model",
+      message: lines.join("\n"),
+      confirmLabel: "Download",
+      onConfirm: () => void this.startDownload(model.id),
+      onCancel: () => this.openHfSearch(query),
+    });
+  }
+
+  private openDownloadsCenter(): void {
+    const records = this.ctx.library.listDownloads(30);
+    const items: ModalItem[] = records.map((record) => {
+      const pct = record.totalBytes ? ((record.downloadedBytes ?? 0) / record.totalBytes) * 100 : null;
+      const bits = [record.status];
+      if (pct !== null) bits.push(`${formatPercent(pct)} of ${formatBytes(record.totalBytes, 1)}`);
+      if (record.bytesPerSecond) bits.push(formatRate(record.bytesPerSecond));
+      bits.push(formatRelativeTime(record.updatedAt));
+      if (record.error) bits.push(record.error);
+      return { id: record.jobId, label: record.model, hint: bits.join(" · ") };
+    });
+    if (this.download) {
+      items.unshift({
+        id: "__active__",
+        label: `● ${this.download.model}`,
+        hint: `${this.download.status} · tracked in this session`,
+      });
+    }
+    this.openListModal({
+      title: "Downloads",
+      subtitle: "Downloaded through LM Studio; finished models appear in the model list",
+      items,
+      maxVisible: 12,
+      emptyText: "No downloads yet. Use Search Hugging Face or the model manager.",
+      help: "r refresh · o model list · Esc close",
+      onSelect: (item) => {
+        this.modal.close();
+        this.openModelManager(item.id === "__active__" ? this.download?.model : item.label);
+      },
+      onKey: (key) => {
+        if (key.name === "r") this.openDownloadsCenter();
+        else if (key.name === "o") {
+          this.modal.close();
+          this.openModelManager();
+        }
+      },
+      onClose: () => this.focusInput(),
+    });
   }
 
   private openModelManager(selectedKey?: string): void {

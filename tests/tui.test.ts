@@ -322,6 +322,85 @@ test("TUI switches right panel tabs and toggles skills with clicks and keys", as
   }
 });
 
+test("TUI searches Hugging Face and shows started downloads", async () => {
+  const downloads: string[] = [];
+  const h = await openTui(120, 34, (req, res) => {
+    if (req.path === "/api/v1/models") {
+      json(res, 200, sampleModels());
+      return;
+    }
+    if (req.path === "/api/v1/models/download") {
+      downloads.push(String((req.body as { model?: string } | undefined)?.model ?? ""));
+      json(res, 200, { job_id: "hf-job-1", status: "downloading", total_size_bytes: 1000, downloaded_bytes: 250 });
+      return;
+    }
+    if (req.path.startsWith("/api/v1/models/download/status/")) {
+      json(res, 200, { job_id: "hf-job-1", status: "downloading", total_size_bytes: 1000, downloaded_bytes: 400 });
+      return;
+    }
+    json(res, 404, { error: { type: "not_found", message: req.path } });
+  });
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify([
+          { id: "acme/tiny-gguf", downloads: 12345, likes: 42, tags: ["gguf"], pipeline_tag: "text-generation", gated: false },
+        ]),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )) as typeof fetch;
+
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    h.setup.mockInput.pressKey("l", { ctrl: true });
+    await waitFrame(h.setup, (f) => f.includes("Search Hugging Face"));
+    await h.setup.mockInput.typeText("tiny");
+    h.setup.mockInput.pressEnter();
+    let frame = await waitFrame(h.setup, (f) => f.includes("acme/tiny-gguf"));
+    assert.match(frame, /12\.3k downloads/);
+
+    const resultLine = frame.split("\n").findIndex((line) => line.includes("acme/tiny-gguf"));
+    assert.ok(resultLine >= 0);
+    h.setup.mockInput.pressEnter();
+    await waitFrame(h.setup, (f) => f.includes("Download model") && f.includes("no cancel endpoint"));
+    h.setup.mockInput.pressEnter();
+    await waitFor(() => downloads.length === 1);
+    assert.equal(downloads[0], "acme/tiny-gguf");
+    await waitFor(() => h.ctx.library.listDownloads().some((record) => record.model === "acme/tiny-gguf"));
+  } finally {
+    globalThis.fetch = realFetch;
+    await h.close();
+  }
+});
+
+test("TUI lists recorded downloads and opens the model manager from there", async () => {
+  const h = await openTui(120, 34, modelsRoute());
+  try {
+    await waitFrame(h.setup, (f) => f.includes("lmterm") && f.includes("online"));
+    h.ctx.library.upsertDownload({
+      jobId: "old-job",
+      model: "acme/older-gguf",
+      quantization: null,
+      status: "completed",
+      totalBytes: 2048,
+      downloadedBytes: 2048,
+      bytesPerSecond: null,
+      error: null,
+      startedAt: Date.now() - 60_000,
+      updatedAt: Date.now() - 30_000,
+    });
+    h.setup.mockInput.pressKey("d", { ctrl: true });
+    const frame = await waitFrame(h.setup, (f) => f.includes("Downloads") && f.includes("acme/older-gguf"));
+    assert.match(frame, /completed/);
+    const row = frame.split("\n").findIndex((line) => line.includes("acme/older-gguf"));
+    assert.ok(row >= 0);
+    await h.setup.flush();
+    await h.setup.mockMouse.click(frame.split("\n")[row]!.indexOf("acme/older-gguf") + 1, row, undefined, { delayMs: 30 });
+    await waitFrame(h.setup, (f) => f.includes("Model manager"));
+  } finally {
+    await h.close();
+  }
+});
+
 test("TUI opens settings with the mouse and saves a custom shortcut", async () => {
   const h = await openTui(110, 32, modelsRoute());
   try {
