@@ -10,6 +10,15 @@ on:
         description: "Release tag to publish (for example v0.1.0)"
         required: true
         type: string
+      platforms:
+        description: "Platform builds to publish"
+        required: false
+        default: "linux"
+        type: choice
+        options:
+          - linux
+          - windows
+          - all
       dry_run:
         description: "Build and test release artifacts without publishing a GitHub Release"
         required: false
@@ -21,21 +30,50 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  prepare:
+    name: Select release platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      artifact_pattern: ${{ steps.select.outputs.artifact_pattern }}
+    steps:
+      - name: Choose platforms
+        id: select
+        shell: bash
+        env:
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          case "$PLATFORMS" in
+            linux)
+              echo 'matrix={"include":[{"os":"ubuntu-latest","platform":"linux"}]}' >> "$GITHUB_OUTPUT"
+              echo 'artifact_pattern=lmterm-release-linux' >> "$GITHUB_OUTPUT"
+              ;;
+            windows)
+              echo 'matrix={"include":[{"os":"windows-latest","platform":"windows"}]}' >> "$GITHUB_OUTPUT"
+              echo 'artifact_pattern=lmterm-release-windows' >> "$GITHUB_OUTPUT"
+              ;;
+            all)
+              echo 'matrix={"include":[{"os":"ubuntu-latest","platform":"linux"},{"os":"windows-latest","platform":"windows"}]}' >> "$GITHUB_OUTPUT"
+              echo 'artifact_pattern=lmterm-release-*' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error title=Unknown platforms input::Expected linux, windows or all, got '$PLATFORMS'."
+              exit 1
+              ;;
+          esac
+
   build:
     name: Build and test (${{ matrix.platform }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux
-          - os: windows-latest
-            platform: windows
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -111,8 +149,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [prepare, build]
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -122,10 +162,10 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
-      - name: Download all platform builds
+      - name: Download selected release builds
         uses: actions/download-artifact@v8
         with:
-          pattern: lmterm-release-*
+          pattern: ${{ needs.prepare.outputs.artifact_pattern }}
           path: release-assets
           merge-multiple: true
 

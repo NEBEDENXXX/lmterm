@@ -5,7 +5,7 @@ LM Terminal uses two GitHub Actions workflows in `.github/workflows/`:
 - `ci.yml` — continuous integration for every push, pull request and manual dispatch.
 - `release.yml` — release builds for Linux and Windows, publishing a GitHub Release for version tags.
 
-Both workflows run on GitHub-hosted runners with the repository's `contents` permission only (`contents: read` for CI, `contents: write` only for the release publish job). Tests use an in-process mock LM Studio server, so CI needs no LM Studio installation, GPU, `lms` CLI or repository secrets.
+Both workflows run on GitHub-hosted runners with `contents: read` at the workflow level; only the release publish job receives `contents: write`. Tests use an in-process mock LM Studio server, so CI needs no LM Studio installation, GPU, `lms` CLI or repository secrets.
 
 ## CI (`ci.yml`)
 
@@ -51,41 +51,47 @@ Failure reporting:
 
 Triggers:
 
-- Push of a tag matching `v*`.
-- `workflow_dispatch` with a required `version` input (for example `v0.1.0`) and an optional `dry_run` boolean that builds and tests both platforms without publishing a GitHub Release.
+- Push of a tag matching `v*` (builds and publishes all platforms).
+- `workflow_dispatch` with a required `version` input (for example `v0.1.0`), an optional `platforms` choice (`linux`, `windows` or `all`; default `linux` for manual runs), and an optional `dry_run` boolean that builds and tests the selected platforms without publishing a GitHub Release.
 
-The workflow is intentionally split so Linux and Windows are built and verified separately before anything is published:
+The workflow is intentionally split so the selected platforms are built and verified before anything is published:
 
-1. **`build` matrix** (`ubuntu-latest` and `windows-latest`, `fail-fast: false`):
+1. **`prepare` job** selects the build matrix and artifact pattern from `platforms`: `linux` builds only `ubuntu-latest`, `windows` builds only `windows-latest`, and `all` builds both. A tag push defaults to `all`.
+2. **`build` matrix** (`fail-fast: false`):
    - `npm ci`, `npm run typecheck`, `npm test` (same test suite as CI).
    - Packs the package into a platform-labelled folder and renames the tarball to `lmterm-<version>-<platform>.tgz`, copying `LICENSE` and `NOTICE` beside it.
    - Uploads `lmterm-release-linux` or `lmterm-release-windows` as artifacts.
    - On failure, uploads `release-test-output-<platform>` and emits an error annotation.
-2. **`publish` job** (runs only if both builds succeed):
-   - Downloads both artifacts with `actions/download-artifact@v8` (`merge-multiple: true`).
+3. **`publish` job** (runs only if the selected builds succeed and `dry_run` is false):
+   - Downloads only the selected artifact(s) with `actions/download-artifact@v8` (`merge-multiple: true`).
    - Verifies that the release tag equals `v<package.json version>`; a mismatch fails with a clear error before anything is published.
    - Generates `SHA256SUMS.txt` for every release asset.
    - Creates the GitHub Release with generated notes (`gh release create`) or, if the release already exists, replaces its assets (`gh release upload --clobber`). This makes re-running a failed publish idempotent.
 
-The published assets are:
+The published assets for a Linux-only run (the default for manual dispatches) are:
 
 - `lmterm-<version>-linux.tgz`
-- `lmterm-<version>-windows.tgz`
 - `LICENSE`, `NOTICE`
 - `SHA256SUMS.txt`
 
-The tarball is a standard npm package (installable with `npm install -g ./lmterm-<version>-linux.tgz`); the two platform builds prove independent build and test runs on Linux and Windows.
+With `platforms: all` or a tag push, `lmterm-<version>-windows.tgz` is added to the same release. A Linux-only release never downloads or uploads the Windows artifact, and the Windows build job does not run for that dispatch.
+
+The tarball is a standard npm package (installable with `npm install -g ./lmterm-<version>-linux.tgz`).
 
 ### Cutting a release
 
 1. Bump the version in `package.json` and `src/meta.ts` (`VERSION`) and update the lockfile if needed (`npm install --package-lock-only`).
 2. Run `npm run typecheck && npm test` locally.
-3. Commit, then either push a tag or dispatch the workflow:
+3. Commit, then either dispatch the workflow or push a tag. A Linux-only release:
+   ```sh
+   gh workflow run release.yml -f version=v0.1.0 -f platforms=linux -f dry_run=false
+   ```
+   Or use Actions → Release → Run workflow with `version: v0.1.0`, `platforms: linux`, `dry_run: false`. The workflow tag check requires the input to match the version already committed on the selected branch. Set `dry_run: true` to verify the selected builds without creating the release.
+   Pushing a tag publishes all platforms:
    ```sh
    git tag v0.1.0
    git push origin main --tags
    ```
-   Or use Actions → Release → Run workflow with `version: v0.1.0`. The workflow tag check requires the input to match the version already committed on the selected branch. Set `dry_run: true` to verify both platform builds without creating the release.
 4. Watch the run:
    ```sh
    gh run list --workflow release.yml
