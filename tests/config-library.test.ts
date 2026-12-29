@@ -146,7 +146,16 @@ test("runtime settings prefer CLI token, then env, then stored credentials", () 
     assert.equal(settings.tokenSource, "cli-stdin");
     assert.equal(settings.apiToken, "stdin-token");
     assert.equal(settings.endpoint, "http://other:1234");
+
+    process.env.LMTERM_ENDPOINT = "http://env-host:4321/v1/";
+    settings = resolveRuntimeSettings(paths, config);
+    assert.equal(settings.endpoint, "http://env-host:4321");
+    settings = resolveRuntimeSettings(paths, config, { endpoint: "http://cli-host:1234" });
+    assert.equal(settings.endpoint, "http://cli-host:1234");
+    delete process.env.LMTERM_ENDPOINT;
+    delete process.env.LM_API_TOKEN;
   } finally {
+    delete process.env.LMTERM_ENDPOINT;
     tmp.cleanup();
   }
 });

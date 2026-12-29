@@ -391,7 +391,16 @@ export function resolveRuntimeSettings(
   config: AppConfig,
   overrides: { endpoint?: string; apiToken?: string } = {},
 ): RuntimeSettings {
-  const endpoint = overrides.endpoint ? normalizeEndpoint(overrides.endpoint) : config.endpoint;
+  let endpoint = config.endpoint;
+  const envEndpoint = process.env.LMTERM_ENDPOINT?.trim();
+  if (envEndpoint) {
+    try {
+      endpoint = normalizeEndpoint(envEndpoint);
+    } catch (err) {
+      throw new ConfigError(`Invalid LMTERM_ENDPOINT: ${(err as Error).message}`);
+    }
+  }
+  if (overrides.endpoint) endpoint = normalizeEndpoint(overrides.endpoint);
   if (overrides.apiToken) return { endpoint, apiToken: overrides.apiToken, tokenSource: "cli-stdin" };
   const envToken = process.env.LMTERM_API_TOKEN || process.env.LM_API_TOKEN;
   if (envToken) return { endpoint, apiToken: envToken, tokenSource: "env" };
