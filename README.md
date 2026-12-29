@@ -13,6 +13,7 @@ A keyboard-first TUI and scriptable CLI for [LM Studio](https://lmstudio.ai) and
 [![Platform](https://img.shields.io/badge/platform-Linux-d78b9a?style=flat-square&logo=linux&logoColor=white)](#install)
 
 <p>
+  <a href="#roadmap">Roadmap</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#commands">Commands</a> ·
@@ -52,6 +53,12 @@ A keyboard-first TUI and scriptable CLI for [LM Studio](https://lmstudio.ai) and
 - **MCP and skills**: discovers LM Studio MCP plugins from `mcp.json` (read-only), manages per-chat ephemeral remote MCP servers, and opts local skills in per session. Header secrets are stored as environment variable names and resolved only at request time.
 - **Monitoring and diagnostics**: `doctor`, `server status/start/stop`, hardware monitor, and server logs with secret redaction.
 - **Safe defaults**: no telemetry, no secrets in output or logs, private file modes (0600/0700), explicit `--yes` confirmation for destructive commands in non-interactive sessions, and `--token-stdin` for passing tokens without shell history.
+
+## Roadmap
+
+- [x] **v0.1.0 — Linux release**: TUI, CLI, stateful chat, model management, presets, MCP, skills, attachments and monitoring.
+- [ ] **Next — Windows release**: validate the Windows build and publish `lmterm` for Windows alongside Linux.
+- [ ] **Later — feedback and polish**: fix rough edges and expand the docs based on real-world use.
 
 ## Requirements
 
