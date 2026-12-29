@@ -280,7 +280,7 @@ GitHub Actions runs typecheck, build and the full test suite on Linux and Window
   <a href="mailto:nebeden@tutamail.com">nebeden@tutamail.com</a>
 </p>
 
-<p align="center"><sub>Found a bug, have an idea, or just want to say hi? Any of the above works.</sub></p>
+<p align="center"><sub>found a bug, want to say how i and my family need to burn in hell, or just want to say hi? any of the above works.</sub></p>
 
 ## License and attribution
 
