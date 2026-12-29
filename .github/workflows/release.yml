@@ -100,7 +100,7 @@ jobs:
         shell: bash
         run: |
           VERSION="$(node -p "require('./package.json').version")"
-          OUT="release-artifacts/lmterm-${VERSION}-${{ matrix.platform }}"
+          OUT="release-artifacts/${{ matrix.platform }}"
           mkdir -p "$OUT"
           npm pack --pack-destination "$OUT"
           mv "$OUT"/lmterm-"${VERSION}".tgz "$OUT"/lmterm-"${VERSION}"-${{ matrix.platform }}.tgz
@@ -120,7 +120,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: lmterm-release-${{ matrix.platform }}
-          path: release-artifacts/lmterm-*/*
+          path: release-artifacts/${{ matrix.platform }}/*
           if-no-files-found: error
           retention-days: 14
 
