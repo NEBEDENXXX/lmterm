@@ -26,16 +26,27 @@
 
 Сервер обычно слушает `http://localhost:1234`. Если команда `lms` уже доступна в `PATH`, можно писать короче: `lms server start`, `lms server status`, `lms server stop`. Из папки проекта те же действия доступны как `node dist/cli.js server start`, `node dist/cli.js server status` и `node dist/cli.js server stop`; в открытом TUI используйте `/server start`, `/server status` и `/server stop`.
 
-## Запустить LM Terminal
+## Установить LM Terminal
 
-Для запуска из любого каталога один раз добавьте команду `lmterm` в пользовательскую папку `~/.local/bin`:
+Самый простой способ — скачать готовый Linux-архив релиза `lmterm-0.1.0-linux.tgz` со страницы [Releases](https://github.com/NEBEDENXXX/lmterm/releases) или выполнить:
+
+```sh
+VERSION=0.1.0
+curl -fLO "https://github.com/NEBEDENXXX/lmterm/releases/download/v$VERSION/lmterm-$VERSION-linux.tgz"
+npm_config_prefix="$HOME/.local" npm install -g "./lmterm-$VERSION-linux.tgz"
+lmterm --version
+```
+
+Команда установится в `~/.local/bin` без `sudo`. В этом аккаунте `~/.local/bin` уже добавляется в `PATH` через `~/.bashrc`; откройте новое окно терминала, если команда пока не находится.
+
+Если проект уже склонирован в `~/Projects/lmterm` и Вы хотите запускать его прямо из исходников, вместо архива можно выполнить:
 
 ```sh
 cd ~/Projects/lmterm
 npm_config_prefix="$HOME/.local" npm link
 ```
 
-В этом аккаунте `~/.local/bin` уже добавляется в `PATH` через `~/.bashrc`. Откройте новое окно терминала, если команда пока не находится.
+## Запустить LM Terminal
 
 Теперь открыть полноэкранный чат можно просто командой:
 
@@ -124,3 +135,5 @@ Slash-команды не отправляются модели: они выпо
 Полезные клавиши в TUI: `Ctrl+N` — новый чат, `Ctrl+K` — поиск по чатам, `F1` — справка, `Tab` — переключение фокуса между полями и панелями, стрелки — выбор, `Enter` — открыть или отправить, `Esc` — закрыть панель или вернуться в поле ввода. Вкладки правой панели листаются стрелками `←`/`→`.
 
 Пока пользуетесь приложением, не останавливайте сервер командой `lms server stop`. Чтобы завершить работу, закройте TUI командой `/quit` или нажмите `Ctrl+C` дважды, затем выполните `~/.lmstudio/bin/lms server stop`.
+
+Вопросы, идеи и отзывы — в разделе [Контакты](../README.md#contact) README.

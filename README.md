@@ -1,40 +1,97 @@
-# LM Terminal (`lmterm`)
+<div align="center">
 
-A terminal-first client and CLI for [LM Studio](https://lmstudio.ai) and llmster. `lmterm` gives you a full-screen TUI for stateful chat, model management, presets, MCP integrations and live system monitoring, plus a scriptable CLI with JSON output for every command.
+# LM Terminal
+
+**Your local models, one terminal away.**
+
+A keyboard-first TUI and scriptable CLI for [LM Studio](https://lmstudio.ai) and llmster. Chat with local models, manage loads and downloads, keep sessions organized, and watch your hardware — without leaving the terminal.
 
 [![CI](https://github.com/NEBEDENXXX/lmterm/actions/workflows/ci.yml/badge.svg)](https://github.com/NEBEDENXXX/lmterm/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/NEBEDENXXX/lmterm?style=flat-square&color=d78b9a&label=release)](https://github.com/NEBEDENXXX/lmterm/releases/latest)
+[![License](https://img.shields.io/github/license/NEBEDENXXX/lmterm?style=flat-square&color=d78b9a)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%E2%89%A526-5fa04e?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org)
+[![Platform](https://img.shields.io/badge/platform-Linux-d78b9a?style=flat-square&logo=linux&logoColor=white)](#install)
 
-## Features
+<p>
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#tui">TUI</a> ·
+  <a href="#configuration-and-data-locations">Configuration</a> ·
+  <a href="#contact">Contact</a>
+</p>
 
-- **TUI** (`lmterm`): chat sidebar, right panel with six tabs (models, prompt, presets, MCP, skills, system), Markdown transcript with code highlighting, streaming reasoning, tool call summaries, attachments and an input/status/model bar. The layout adapts to narrow and short terminals (verified in tests down to 38×12), with built-in rosewood and graphite themes, custom themes and mouse support.
+</div>
+
+## Demo
+
+<p align="center">
+  <a href="docs/media/demo.mp4"><img src="docs/media/demo-chat.gif" alt="LM Terminal streaming a reply in the Rosewood theme" width="900"></a>
+</p>
+
+<p align="center">
+  <sub>GIF previews are silent. <a href="docs/media/demo.mp4"><b>Watch the 26-second demo with custom typing sounds (MP4)</b></a>.</sub>
+</p>
+
+<p align="center">
+  <a href="docs/media/demo-palette.gif"><img src="docs/media/demo-palette.gif" alt="Slash command palette with a centered selection and fading rows" width="410"></a>
+  &nbsp;
+  <a href="docs/media/demo-models.gif"><img src="docs/media/demo-models.gif" alt="Model picker in LM Terminal" width="410"></a>
+</p>
+
+<p align="center">
+  <sub>Slash command palette (left) and model picker (right). Click a preview to open the full-size GIF.</sub>
+</p>
+
+## Highlights
+
+- **Adaptive TUI** (`lmterm`): chat sidebar, right panel with six tabs (models, prompt, presets, MCP, skills, system), Markdown transcript with code highlighting, streaming reasoning and tool calls, attachments, and an input/status/model bar. Built-in `rosewood` and `graphite` themes, custom themes, mouse support, and layouts verified down to 38×12.
 - **Stateful chat**: uses LM Studio's Native REST API v1 (`/api/v1/chat` with `store: true` and `previous_response_id`). When a stored chain is unavailable, it falls back to the full transcript through `/v1/chat/completions` and marks the turn as a fallback.
-- **Models**: list, inspect, load with supported options, unload, download and track jobs. GPU offload ratio is applied through the official `lms` CLI because the REST API has no offload field.
-- **Sessions, history and presets**: SQLite-backed history, search, Markdown export, rename, delete with confirmation, and reusable presets that can be applied to sessions or exported/imported as JSON.
-- **MCP**: discovers LM Studio MCP plugins from `mcp.json` (read-only) and manages per-chat ephemeral remote MCP servers. Header secrets are stored as environment variable names and resolved only at request time.
+- **Models**: list, inspect, load with supported options, unload, download and track jobs. GPU offload is applied through the official `lms` CLI because the REST API has no offload field.
+- **Sessions, folders and presets**: SQLite-backed history with search, pinning, folders, branching, Markdown export, rename, and delete with confirmation; reusable presets with JSON export/import.
+- **MCP and skills**: discovers LM Studio MCP plugins from `mcp.json` (read-only), manages per-chat ephemeral remote MCP servers, and opts local skills in per session. Header secrets are stored as environment variable names and resolved only at request time.
 - **Monitoring and diagnostics**: `doctor`, `server status/start/stop`, hardware monitor, and server logs with secret redaction.
 - **Safe defaults**: no telemetry, no secrets in output or logs, private file modes (0600/0700), explicit `--yes` confirmation for destructive commands in non-interactive sessions, and `--token-stdin` for passing tokens without shell history.
 
 ## Requirements
 
-- Node.js 26 or newer (uses built-in `fetch`, `node:sqlite`, `node:test` and experimental FFI for OpenTUI).
+- Linux with Node.js 26 or newer (uses built-in `fetch`, `node:sqlite`, `node:test` and experimental FFI for OpenTUI).
 - LM Studio 0.4.0+ with the Local Server enabled and the Native REST API v1 reachable at `http://localhost:1234` (configurable).
-- A modern terminal: on Linux any UTF-8 terminal with mouse support (kitty, alacritty, GNOME Terminal, Konsole, foot, tmux); on Windows use Windows Terminal (recommended) or PowerShell 7 in Windows Terminal for colors, mouse, resize events and wide characters.
-- Optional: the official `lms` CLI (normally `~/.lmstudio/bin/lms`, on Windows `%USERPROFILE%\.lmstudio\bin\lms.exe`) for `server start/stop`, `models load --gpu`, and live log streaming via `lmterm logs --source`.
+- A modern UTF-8 terminal with mouse support: kitty, alacritty, GNOME Terminal, Konsole, foot or tmux.
+- Optional: the official `lms` CLI (normally `~/.lmstudio/bin/lms`) for `server start/stop`, `models load --gpu`, and live log streaming via `lmterm logs --source`.
 
 ## Install
 
-From a clone of this repository on Linux:
+### Linux (release tarball)
+
+The current release ships the Linux build `lmterm-0.1.0-linux.tgz`:
 
 ```sh
+VERSION=0.1.0
+curl -fLO "https://github.com/NEBEDENXXX/lmterm/releases/download/v$VERSION/lmterm-$VERSION-linux.tgz"
+npm_config_prefix="$HOME/.local" npm install -g "./lmterm-$VERSION-linux.tgz"
+lmterm --version
+```
+
+This installs a user-local `lmterm` command into `~/.local/bin` without requiring `sudo`. Make sure `~/.local/bin` is on `PATH` (open a new terminal afterward if needed). Release assets, including `SHA256SUMS.txt`, are on the [Releases](https://github.com/NEBEDENXXX/lmterm/releases) page.
+
+### From source (Linux)
+
+```sh
+git clone https://github.com/NEBEDENXXX/lmterm.git
+cd lmterm
 npm ci
 npm run build
 npm_config_prefix="$HOME/.local" npm link
 lmterm --version
 ```
 
-This creates a user-local `lmterm` command in `~/.local/bin` without requiring `sudo`. Ensure `~/.local/bin` is on `PATH` (the current user's `.bashrc` already adds it; open a new terminal afterward if needed). The `lmterm` executable is `dist/cli.js`.
+The `lmterm` executable is `dist/cli.js`.
 
-On Windows (PowerShell or Windows Terminal, Node.js 26 x64):
+<details>
+<summary><b>Windows (source build, not part of the current release)</b></summary>
+
+Windows packaging is planned separately and is not included in the current release. The source can still be built with Node.js 26 x64 from PowerShell or Windows Terminal:
 
 ```powershell
 npm ci
@@ -45,9 +102,11 @@ lmterm --version
 
 `npm link` creates the `lmterm.cmd` shim in npm's global prefix (usually `%APPDATA%\npm`); make sure that directory is on `PATH`. Run the TUI inside Windows Terminal so ANSI colors, the alternate screen, mouse events and resize work correctly. The default `lms` lookup also appends `.exe`; if the CLI lives elsewhere, set `lmsBinary` in the config or `LMTERM_LMS_BIN`.
 
+</details>
+
 ## Quick start
 
-For the project checkout and a step-by-step guide, see [Простая инструкция](docs/quick-start-for-beginners.md). After the one-time user-local install below, start the API server with `lmterm server start` (or `~/.lmstudio/bin/lms server start`) and open the TUI with `lmterm` or `lmterm start`.
+For the project checkout and a step-by-step guide in Russian, see [Простая инструкция](docs/quick-start-for-beginners.md). After installing, start the API server with `lmterm server start` (or `~/.lmstudio/bin/lms server start`) and open the TUI with `lmterm` or `lmterm start`.
 
 ```sh
 lmterm                                   # open the TUI (interactive terminal required)
@@ -66,12 +125,12 @@ All commands accept the global options `--endpoint <url>`, `--json`, `--no-color
 
 | Command | Purpose |
 | --- | --- |
-| `lmterm` / `lmterm tui` | Open the full-screen TUI (default command). |
+| `lmterm` / `lmterm tui` / `lmterm start` | Open the full-screen TUI (default command). |
 | `lmterm chat [prompt...]` | One-shot prompt, piped stdin, or interactive chat with `--session`, `-m/--model`, `--preset`, `--system`, `--title`, `--quiet` and generation flags (`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--repeat-penalty`, `--max-output-tokens`, `--context-length`, `--reasoning`). |
 | `lmterm models list [--loaded] [--type <type>]` | List models with size, quantization, context and loaded instances. |
 | `lmterm models loaded` | List loaded instances and their configuration. |
 | `lmterm models info <model>` | Show full metadata and supported load options. |
-| `lmterm models load <model> [options]` | Load via REST (`--context-length`, `--eval-batch-size`, `--flash-attention`, `--kv-cache-gpu`, `--num-experts`, `--no-echo-config`) or via the `lms` CLI (`--gpu <ratio\|max\|off>`). |
+| `lmterm models load <model> [options]` | Load via REST (`--context-length`, `--eval-batch-size`, `--flash-attention`, `--kv-cache-gpu`, `--num-experts`, `--no-echo-config`, `--parallel`, `--ttl`) or via the `lms` CLI (`--gpu <ratio\|max\|off>`). |
 | `lmterm models unload [<model>] [--all]` | Unload a model/instance or everything loaded. |
 | `lmterm models download <model> [--quantization <q>] [--no-wait]` | Download from the LM Studio catalog or a Hugging Face URL. |
 | `lmterm models status [job]` | Show a live download job or recent job history. |
@@ -163,7 +222,7 @@ printf '%s' "$LM_STUDIO_TOKEN" | lmterm config set-api-token-stdin
 
 ## Security and privacy
 
-- **No telemetry**: `lmterm` only talks to the configured LM Studio endpoint and, when you explicitly request it, the `lms` CLI.
+- **No telemetry**: `lmterm` only talks to the configured LM Studio endpoint and, when you explicitly request it, the `lms` CLI and Hugging Face when searching/downloading models.
 - **Secrets**: tokens are never printed by CLI output, TUI status, exports or logs. `--json` error payloads omit request headers. Log reading and following redact bearer tokens, `sk-...` keys and `authorization`/`api_key`/`token`/`password`/`secret` fields.
 - **MCP secrets**: `lmterm mcp add --header-env Header=ENV_VAR` stores only the variable name; values are resolved from the environment at request time and are never written to SQLite or echoed.
 - **Confirmations**: destructive commands (`history delete`, `presets delete`, `mcp remove`), model load/unload and MCP enablement in the TUI ask for confirmation. In non-interactive sessions you must pass `--yes`; piped input is never treated as consent.
@@ -196,8 +255,28 @@ node --experimental-ffi --disable-warning=ExperimentalWarning --experimental-str
 
 ## CI/CD
 
-GitHub Actions runs typecheck, build and the full test suite on Linux and Windows for pushes, pull requests and manual dispatches, uploads test logs and packaged build artifacts, and builds release artifacts per platform for tags `v*`. See [docs/ci-cd.md](docs/ci-cd.md) for workflow details, how to inspect runs and how to cut a release.
+GitHub Actions runs typecheck, build and the full test suite on Linux and Windows for pushes, pull requests and manual dispatches, and uploads test logs and packaged build artifacts. The Release workflow can publish a Linux-only release (the default for manual runs) or include Windows, and creates a GitHub Release for version tags. See [docs/ci-cd.md](docs/ci-cd.md) for workflow details, how to inspect runs and how to cut a release.
+
+## Contact
+
+<p align="center">
+  <a href="https://t.me/nebedenxxx"><img src="https://img.shields.io/badge/Telegram-%40nebedenxxx-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram"></a>
+  <a href="https://discord.com/users/1221381492324696145"><img src="https://img.shields.io/badge/Discord-profile-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
+  <a href="https://x.com/NEBEDENXXX"><img src="https://img.shields.io/badge/X-%40NEBEDENXXX-000000?style=for-the-badge&logo=x&logoColor=white" alt="X"></a>
+  <a href="mailto:nebeden@tutamail.com"><img src="https://img.shields.io/badge/Email-nebeden%40tutamail.com-d78b9a?style=for-the-badge" alt="Email"></a>
+</p>
+
+<p align="center">
+  <a href="https://t.me/nebedenxxx">t.me/nebedenxxx</a> ·
+  <a href="https://discord.com/users/1221381492324696145">discord.com/users/1221381492324696145</a> ·
+  <a href="https://x.com/NEBEDENXXX">x.com/NEBEDENXXX</a> ·
+  <a href="mailto:nebeden@tutamail.com">nebeden@tutamail.com</a>
+</p>
+
+<p align="center"><sub>Found a bug, have an idea, or just want to say hi? Any of the above works.</sub></p>
 
 ## License and attribution
 
 MIT License — see [LICENSE](LICENSE). Third-party dependency and trademark attribution is in [NOTICE](NOTICE).
+
+<p align="center"><sub>LM Terminal is an independent project and is not affiliated with Element Labs, Inc.</sub></p>
