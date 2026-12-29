@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import {
+  CLI_PATH,
   makeTempEnv,
   MockLmStudio,
   json,
@@ -100,6 +102,26 @@ test("CLI help, version and non-TTY guidance follow the exit code contract", asy
     const missingArg = await cli(env, ["models", "load"]);
     assert.equal(missingArg.code, 2);
     assert.match(missingArg.stderr, /missing required argument/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test("CLI exits quietly when its stdout pipe closes early", { skip: process.platform === "win32" }, async () => {
+  const env = makeTempEnv();
+  try {
+    const command = `set -o pipefail; ${JSON.stringify(process.execPath)} ${JSON.stringify(CLI_PATH)} config list | head -n 1`;
+    const result = await new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+      const child = spawn("bash", ["-c", command], { env: env.env, stdio: ["ignore", "pipe", "pipe"] });
+      let stderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      child.stdout.resume();
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stderr }));
+    });
+    assert.equal(result.code, 0);
+    assert.equal(result.stderr, "");
   } finally {
     env.cleanup();
   }

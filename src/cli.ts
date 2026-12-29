@@ -14,6 +14,13 @@ import { registerPresets } from "./cli/commands/presets.js";
 import { registerMcp } from "./cli/commands/mcp.js";
 import { registerChat } from "./cli/commands/chat.js";
 
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") process.exit(0);
+    throw err;
+  });
+}
+
 const program = new Command();
 
 program
