@@ -56,9 +56,9 @@ A keyboard-first TUI and scriptable CLI for [LM Studio](https://lmstudio.ai) and
 
 ## Roadmap
 
-- [x] **v0.1.0 — Linux release**: TUI, CLI, stateful chat, model management, presets, MCP, skills, attachments and monitoring.
-- [ ] **Next — Windows release**: validate the Windows build and publish `lmterm` for Windows alongside Linux.
-- [ ] **Later — feedback and polish**: fix rough edges and expand the docs based on real-world use.
+- [x] **linux release**
+- [ ] **next - windows🪟🪟 release**
+- [ ] **later - something something and then something i have no idea tbh**
 
 ## Requirements
 
