@@ -31,7 +31,7 @@ A keyboard-first TUI and scriptable CLI for [LM Studio](https://lmstudio.ai) and
 </p>
 
 <p align="center">
-  <sub>GIF previews are silent. <a href="docs/media/demo.mp4"><b>Watch the 26-second demo (MP4)</b></a>.</sub>
+ <a href="docs/media/demo.mp4"><b>Watch the 26-second demo (MP4)</b></a>.</sub>
 </p>
 
 <p align="center">
