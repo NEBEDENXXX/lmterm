@@ -6,9 +6,9 @@
 
 A keyboard-first TUI and scriptable CLI for [LM Studio](https://lmstudio.ai) and llmster. Chat with local models, manage loads and downloads, keep sessions organized, and watch your hardware — without leaving the terminal.
 
-[![CI](https://github.com/NEBEDENXXX/lmterm/actions/workflows/ci.yml/badge.svg)](https://github.com/NEBEDENXXX/lmterm/actions/workflows/ci.yml)
-[![Latest release](https://img.shields.io/github/v/release/NEBEDENXXX/lmterm?style=flat-square&color=d78b9a&label=release)](https://github.com/NEBEDENXXX/lmterm/releases/latest)
-[![License](https://img.shields.io/github/license/NEBEDENXXX/lmterm?style=flat-square&color=d78b9a)](LICENSE)
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?style=flat-square&logo=githubactions&logoColor=white)](https://github.com/NEBEDENXXX/lmterm/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v0.1.0-d78b9a?style=flat-square)](https://github.com/NEBEDENXXX/lmterm/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-d78b9a?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%E2%89%A526-5fa04e?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org)
 [![Platform](https://img.shields.io/badge/platform-Linux-d78b9a?style=flat-square&logo=linux&logoColor=white)](#install)
 
